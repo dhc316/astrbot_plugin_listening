@@ -427,7 +427,7 @@ class ListeningPlugin(Star):
         state = "开启" if chat.active(now, self.settings.max_rounds) else "关闭"
         modes = {"off": "不限制", "whitelist": "白名单", "blacklist": "黑名单"}
         yield event.plain_result(
-            f"聆听｜{'启用' if self.settings.enabled else '关闭'}\n"
+            f"聆听·自动连续对话｜{'启用' if self.settings.enabled else '关闭'}\n"
             f"群 ID：{event.get_group_id()}；用户 ID：{event.get_sender_id()}\n"
             f"机器人实例 ID：{event.get_platform_id()}\n"
             f"群聊范围：{modes[self.settings.group_access.mode]}；"

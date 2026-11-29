@@ -1,6 +1,6 @@
 {
   "enabled": {
-    "description": "启用聆听",
+    "description": "启用聆听·自动连续对话",
     "type": "bool",
     "default": true,
     "hint": "关闭后普通群消息不会因本插件的监听器而进入唤醒管道。"

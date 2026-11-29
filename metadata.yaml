@@ -1,8 +1,8 @@
 name: astrbot_plugin_listening
-display_name: 聆听
+display_name: 聆听·自动连续对话
 short_desc: 自动对话接续，触发 bot 后无需反复使用唤醒词，支持聆听窗口自动延长。
 desc: 本插件核心功能为自动对话接续，在触发bot后不需要反复使用唤醒词，可自然接续对话，支持聆听窗口自动延长，适合群聊场景。同时内置了唤醒关键词等功能
-version: 1.1.0
+version: 1.1.1
 author: dhc316
 repo: https://github.com/dhc316/astrbot_plugin_listening
 astrbot_version: ">=4.29.4,<5"

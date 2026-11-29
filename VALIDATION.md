@@ -1,6 +1,6 @@
 # 验证记录
 
-日期：2026-11-29。环境：Windows、Python 3.12.6、AstrBot 4.29.4。
+日期：2026-11-30。环境：Windows、Python 3.12.6、AstrBot 4.29.4。
 
 ## 已完成
 
