@@ -206,6 +206,38 @@ async def main():
         await process("你继续")
         assert len(chat.calls) == before + 1
 
+        config_module = importlib.import_module(
+            type(plugin).__module__.rsplit(".", 1)[0] + ".config"
+        )
+        rule = config_module.AccessRule
+        ids = config_module.identifiers
+        plugin.settings = replace(
+            plugin.settings,
+            group_access=rule("whitelist", ids(["group1"])),
+            user_access=rule("whitelist", ids(["u1", "u2"]), ids(["u2"])),
+        )
+        before = len(chat.calls)
+        denied = await process("小鲸鱼", "u2")
+        assert len(chat.calls) == before and not denied.delivered
+        assert denied.get_extra(module.EXTRA) is None
+        denied = await process("你继续", "u3")
+        assert len(chat.calls) == before and not denied.delivered
+        await process("小鲸鱼", "u1")
+        assert len(chat.calls) == before + 1
+        plugin.settings = replace(
+            plugin.settings,
+            group_access=rule("whitelist", ids(["group1"]), ids(["group1"])),
+        )
+        denied = await process("小鲸鱼", "u1")
+        assert len(chat.calls) == before + 1 and not denied.delivered
+        # Access denial only affects this plugin, including its wake-block switch.
+        external = await process("普通讨论", "u1", mention=True)
+        assert len(chat.calls) == before + 2 and external.delivered
+        assert state.rounds == 1
+        plugin.settings = replace(plugin.settings, group_access=rule("whitelist"))
+        denied = await process("小鲸鱼", "u1")
+        assert len(chat.calls) == before + 2 and not denied.delivered
+
         cid = await core.conversation_manager.get_curr_conversation_id(
             first.unified_msg_origin
         )
@@ -226,6 +258,11 @@ async def main():
             "ordinary_llm_adapter": True,
             "block_external_wake": True,
             "own_wake_while_blocked": True,
+            "group_and_user_whitelist": True,
+            "blacklist_priority": True,
+            "empty_whitelist_denies": True,
+            "denied_events_not_observed": True,
+            "external_wake_preserved_for_denied_events": True,
             "conversation_history_persisted": len(history),
             "simulated_chat_requests": len(chat.calls),
             "live_model_calls": 0,

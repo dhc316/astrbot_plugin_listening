@@ -43,10 +43,16 @@ from astrbot.api.provider import (  # noqa: E402
     ProviderRequest,
 )
 from astrbot.core.provider.decision import DecisionService  # noqa: E402
-from astrbot_plugin_listening.config import Settings, normalize  # noqa: E402
+from astrbot_plugin_listening.config import (  # noqa: E402
+    AccessRule,
+    Settings,
+    identifiers,
+    normalize,
+)
 from astrbot_plugin_listening.judge import Judge, Verdict, parse  # noqa: E402
 from astrbot_plugin_listening.main import (  # noqa: E402
     EXTRA,
+    AllowedGroups,
     EnabledGroups,
     ListeningPlugin,
     group_key,
@@ -114,6 +120,49 @@ def response(text="回答", role="assistant"):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_access_modes_and_blacklist_priority(self):
+        for mode, white, black, expected in (
+            ("off", [], ["u1"], True),
+            ("whitelist", ["u1"], [], True),
+            ("whitelist", ["u2"], [], False),
+            ("whitelist", [], [], False),
+            ("whitelist", ["u1"], ["u1"], False),
+            ("blacklist", [], ["u1"], False),
+            ("blacklist", [], ["u2"], True),
+            ("invalid", ["u1"], [], False),
+        ):
+            with self.subTest(mode=mode, white=white, black=black):
+                rule = AccessRule.load(
+                    {
+                        "user_access_mode": mode,
+                        "user_whitelist": white,
+                        "user_blacklist": black,
+                    },
+                    "user",
+                )
+                self.assertEqual(rule.allows("u1", "bot1"), expected)
+
+    def test_identifiers_preserve_case_and_leading_zeroes(self):
+        self.assertEqual(
+            identifiers([" 00123 ", 123, "UserA", "00123", True, {}, None]),
+            frozenset({"00123", "123", "UserA"}),
+        )
+        self.assertEqual(
+            identifiers("00123，UserA\n123"), identifiers(["00123", "UserA", 123])
+        )
+        self.assertEqual(identifiers(123), frozenset({"123"}))
+        self.assertFalse(
+            AccessRule("whitelist", identifiers(["UserA"])).allows("usera", "bot1")
+        )
+
+    def test_instance_qualified_ids_match_exactly(self):
+        rule = AccessRule("whitelist", identifiers(["bot1:u1"]))
+        self.assertTrue(rule.allows("u1", "bot1"))
+        self.assertFalse(rule.allows("u1", "bot2"))
+        self.assertFalse(rule.allows("u10", "bot1"))
+        rule = replace(rule, blacklist=identifiers(["u1"]))
+        self.assertFalse(rule.allows("u1", "bot1"))
+
     def test_normalization(self):
         self.assertEqual(normalize(" Ｂ\u200bot   你好 "), "bot 你好")
 
@@ -398,6 +447,149 @@ class ListeningTests(unittest.IsolatedAsyncioTestCase):
         event = Event("小鲸鱼")
         self.assertFalse(EnabledGroups().filter(event, {}))
         self.assertIsNone(event.get_extra(EXTRA))
+
+    async def test_group_and_user_access_must_both_pass(self):
+        self.plugin = self.make_plugin(
+            group_access_mode="whitelist",
+            group_whitelist=["g1"],
+            user_access_mode="whitelist",
+            user_whitelist=["u1"],
+        )
+        for group, user, allowed in (
+            ("g1", "u1", True),
+            ("g1", "u2", False),
+            ("g2", "u1", False),
+            ("g2", "u2", False),
+        ):
+            with self.subTest(group=group, user=user):
+                event = Event("小鲸鱼", group=group, user=user)
+                self.assertEqual(self.plugin.eligible(event), allowed)
+                self.assertEqual(len(await self.own_reply(event)), int(allowed))
+                if not allowed:
+                    self.assertIsNone(event.get_extra(EXTRA))
+        self.assertEqual(set(self.plugin.store.chats), {"bot1:g1"})
+
+    async def test_access_denial_does_not_observe_judge_or_suppress_others(self):
+        self.plugin = self.make_plugin(
+            user_access_mode="blacklist",
+            user_blacklist=["u2"],
+            block_other_wakes=True,
+            judge_provider_id="judge",
+        )
+        first = await self.external_reply()
+        chat = self.plugin.store.get(group_key(first))
+        self.plugin.judge.evaluate = AsyncMock(return_value=Verdict(1))
+        snapshot = (chat.rounds, chat.expires_at, list(chat.history))
+        for text in ("小鲸鱼", "你继续", "讨论内容"):
+            event = Event(text, user="u2", explicit=True)
+            original_flag = event.call_llm
+            self.assertFalse(EnabledGroups().filter(event, {}))
+            self.assertEqual(await self.own_reply(event), [])
+            await self.plugin.enforce(event)
+            await self.plugin.guard_request(event, SimpleNamespace())
+            await self.plugin.model_finished(event, response())
+            await event.send(event.plain_result("其他插件仍可回复"))
+            self.assertEqual(event.call_llm, original_flag)
+            self.assertFalse(event.is_stopped())
+            self.assertIsNone(event.get_extra(EXTRA))
+        self.assertEqual(snapshot, (chat.rounds, chat.expires_at, list(chat.history)))
+        self.plugin.judge.evaluate.assert_not_awaited()
+        self.assertEqual(len(await self.own_reply(Event("你继续", user="u3"))), 1)
+
+    async def test_blacklist_priority_blocks_force_for_both_scopes(self):
+        for scope, target in (("group", "g1"), ("user", "u1")):
+            with self.subTest(scope=scope):
+                settings = Settings.load(
+                    {
+                        f"{scope}_access_mode": "whitelist",
+                        f"{scope}_whitelist": [target],
+                        f"{scope}_blacklist": [target],
+                    }
+                )
+                self.plugin.settings = replace(
+                    self.plugin.settings,
+                    group_access=settings.group_access,
+                    user_access=settings.user_access,
+                )
+                self.assertEqual(await self.own_reply(Event("小鲸鱼")), [])
+        self.assertFalse(self.plugin.store.chats)
+
+    async def test_empty_whitelist_denies_without_allocating_state(self):
+        for scope in ("group", "user"):
+            with self.subTest(scope=scope):
+                self.plugin.settings = Settings.load(
+                    {f"{scope}_access_mode": "whitelist"}
+                )
+                self.assertFalse(EnabledGroups().filter(Event(), {}))
+        self.assertFalse(self.plugin.store.chats)
+
+    async def test_denied_messages_not_in_next_judgement_context(self):
+        self.plugin = self.make_plugin(
+            user_access_mode="blacklist",
+            user_blacklist=["u2"],
+            judge_provider_id="judge",
+        )
+        await self.external_reply()
+        self.plugin.judge.evaluate = AsyncMock(return_value=Verdict(0))
+        await self.own_reply(Event("不应进入判断历史", user="u2"))
+        await self.own_reply(Event("正常讨论", user="u3"))
+        payload = self.plugin.judge.evaluate.call_args.args[0]
+        self.assertNotIn("不应进入判断历史", json.dumps(payload, ensure_ascii=False))
+
+    async def test_admin_commands_respect_access_even_when_disabled(self):
+        first = await self.external_reply()
+        chat = self.plugin.store.get(group_key(first))
+        self.plugin.settings = replace(
+            self.plugin.settings,
+            enabled=False,
+            user_access=AccessRule("blacklist", blacklist=identifiers(["u2"])),
+        )
+        denied = Event("listen_reset", user="u2")
+        self.assertFalse(AllowedGroups().filter(denied, {}))
+        self.assertEqual([r async for r in self.plugin.status(denied)], [])
+        self.assertEqual([r async for r in self.plugin.reset(denied)], [])
+        self.assertIs(self.plugin.store.chats[group_key(first)], chat)
+        allowed = Event("listen")
+        self.assertTrue(AllowedGroups().filter(allowed, {}))
+        result = [r async for r in self.plugin.status(allowed)]
+        text = "".join(part.text for part in result[0].chain)
+        self.assertIn("群 ID：g1；用户 ID：u1", text)
+        self.assertIn("机器人实例 ID：bot1", text)
+        self.assertIn("用户范围：黑名单", text)
+
+    async def test_access_change_during_judge_discards_result(self):
+        self.plugin = self.make_plugin(judge_provider_id="judge")
+        first = await self.external_reply()
+        chat = self.plugin.store.get(group_key(first))
+
+        async def restrict(payload):
+            self.plugin.settings = replace(
+                self.plugin.settings,
+                user_access=AccessRule("blacklist", blacklist=identifiers(["u1"])),
+            )
+            return Verdict(1)
+
+        self.plugin.judge.evaluate = restrict
+        self.assertEqual(await self.own_reply(Event("讨论内容")), [])
+        self.assertIsNone(chat.judging)
+        self.assertEqual(chat.rounds, 1)
+
+    async def test_access_change_blocks_old_request_and_late_send(self):
+        event = Event("小鲸鱼")
+        generator = self.plugin.listen(event)
+        request = await anext(generator)
+        chat = self.plugin.store.get(group_key(event))
+        self.plugin.settings = replace(
+            self.plugin.settings,
+            group_access=AccessRule("blacklist", blacklist=identifiers(["g1"])),
+        )
+        await self.plugin.guard_request(event, request)
+        self.assertTrue(event.is_stopped())
+        await self.plugin.model_finished(event, response())
+        await event.send(event.plain_result("已开始发送的旧回复"))
+        self.assertEqual(chat.rounds, 0)
+        self.assertEqual(chat.expires_at, 0)
+        await generator.aclose()
 
     async def test_model_positive_reply_and_negative_no_reply(self):
         self.plugin = self.make_plugin(judge_provider_id="judge")

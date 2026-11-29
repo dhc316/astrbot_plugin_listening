@@ -66,6 +66,13 @@ class EnabledGroups(filter.CustomFilter):
         return True
 
 
+class AllowedGroups(filter.CustomFilter):
+    """Apply access rules to admin commands even when listening is disabled."""
+
+    def filter(self, event: AstrMessageEvent, cfg) -> bool:
+        return _active is not None and _active.access_allowed(event)
+
+
 class ListeningPlugin(Star):
     def __init__(self, context: Context, config):
         super().__init__(context)
@@ -81,12 +88,21 @@ class ListeningPlugin(Star):
 
     def eligible(self, event) -> bool:
         """Only incoming group events participate in listening."""
+        return self.settings.enabled and self.access_allowed(event)
+
+    def access_allowed(self, event) -> bool:
+        """Require both group and sender admission before observing any data."""
         return (
             not self.closed
-            and self.settings.enabled
             and not event.is_private_chat()
             and bool(event.get_group_id())
             and str(event.get_sender_id()) != str(event.get_self_id())
+            and self.settings.group_access.allows(
+                event.get_group_id(), event.get_platform_id()
+            )
+            and self.settings.user_access.allows(
+                event.get_sender_id(), event.get_platform_id()
+            )
         )
 
     def observe(self, event) -> Observation:
@@ -113,7 +129,7 @@ class ListeningPlugin(Star):
 
         async def observed_send(message, *args, **kwargs):
             result = await send(message, *args, **kwargs)
-            if has_content(message):
+            if self.eligible(event) and has_content(message):
                 self.sent(observation, chain_text(message))
             return result
 
@@ -143,7 +159,7 @@ class ListeningPlugin(Star):
                     raise
                 finally:
                     observation.stream_depth -= 1
-                if seen:
+                if seen and self.eligible(event):
                     self.sent(observation, "".join(parts)[:MESSAGE_CHARS])
                 return result
 
@@ -260,7 +276,11 @@ class ListeningPlugin(Star):
             if not cid:
                 cid = await manager.new_conversation(umo)
             conversation = await manager.get_conversation(umo, cid)
-            if conversation is None or not self.store.valid(reply, self.clock()):
+            if (
+                conversation is None
+                or not self.eligible(event)
+                or not self.store.valid(reply, self.clock())
+            ):
                 return
             # The host reloads this conversation after taking its session lock.
             yield event.request_llm(prompt=text, conversation=conversation)
@@ -316,6 +336,8 @@ class ListeningPlugin(Star):
         ):
             return None
         chat.judging = None
+        if not self.eligible(event):
+            return None
         if verdict.error:
             self.stats["judge_errors"] += 1
             self.logger.debug("Listening judge failed: %s", verdict.error)
@@ -327,6 +349,8 @@ class ListeningPlugin(Star):
     @filter.custom_filter(EnabledGroups, priority=LAST)
     async def enforce(self, event: AstrMessageEvent) -> None:
         """Reassert the default-pipeline policy after normal plugin handlers."""
+        if not self.eligible(event):
+            return
         observation = event.get_extra(EXTRA)
         if isinstance(observation, Observation) and (
             observation.block or observation.handled
@@ -337,6 +361,10 @@ class ListeningPlugin(Star):
     async def guard_request(self, event: AstrMessageEvent, request) -> None:
         """Guard standard plugin requests as well as the default LLM route."""
         if not self.eligible(event):
+            observation = event.get_extra(EXTRA)
+            if isinstance(observation, Observation) and observation.handled:
+                event.should_call_llm(True)
+                event.stop_event()
             return
         observation = self.observe(event)
         if not self.store.current(observation.chat):
@@ -384,21 +412,26 @@ class ListeningPlugin(Star):
         self.commit(observation)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.custom_filter(AllowedGroups)
     @filter.command("listen", alias={"聆听"})
     async def status(self, event: AstrMessageEvent):
         """Show current listening rounds, expiry, stage, and model counters."""
+        if not self.access_allowed(event):
+            return
         observation = event.get_extra(EXTRA)
         if isinstance(observation, Observation):
             observation.ignore = True
-        if event.is_private_chat():
-            yield event.plain_result("请在群聊中使用此命令。")
-            return
         chat = self.store.get(group_key(event))
         now = self.clock()
         stage = self.settings.stage(max(0, now - chat.started_at))
         state = "开启" if chat.active(now, self.settings.max_rounds) else "关闭"
+        modes = {"off": "不限制", "whitelist": "白名单", "blacklist": "黑名单"}
         yield event.plain_result(
             f"聆听｜{'启用' if self.settings.enabled else '关闭'}\n"
+            f"群 ID：{event.get_group_id()}；用户 ID：{event.get_sender_id()}\n"
+            f"机器人实例 ID：{event.get_platform_id()}\n"
+            f"群聊范围：{modes[self.settings.group_access.mode]}；"
+            f"用户范围：{modes[self.settings.user_access.mode]}\n"
             f"轮次：{chat.rounds}/{self.settings.max_rounds}（含首次回复）\n"
             f"监听：{state}，"
             f"剩余 {max(0, int(chat.expires_at - now))} 秒\n"
@@ -411,14 +444,16 @@ class ListeningPlugin(Star):
         )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.custom_filter(AllowedGroups)
     @filter.command("listen_reset", alias={"聆听重置"})
     async def reset(self, event: AstrMessageEvent):
         """Invalidate old requests and close the current group window."""
+        if not self.access_allowed(event):
+            return
         observation = event.get_extra(EXTRA)
         if isinstance(observation, Observation):
             observation.ignore = True
-        if not event.is_private_chat():
-            self.store.reset(group_key(event))
+        self.store.reset(group_key(event))
         yield event.plain_result("已关闭本群监听窗口，旧判断和旧回复不能再续期开窗。")
 
     async def terminate(self) -> None:

@@ -45,6 +45,50 @@ def words(value: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(normalize(v)[:100] for v in value if normalize(v)))
 
 
+def identifiers(value: Any) -> frozenset[str]:
+    """Keep opaque platform IDs intact, including case and leading zeroes."""
+    if isinstance(value, str):
+        value = value.replace("，", ",").replace("\n", ",").split(",")
+    elif isinstance(value, int) and not isinstance(value, bool):
+        value = [value]
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(
+        str(item).strip()
+        for item in value
+        if isinstance(item, (str, int))
+        and not isinstance(item, bool)
+        and str(item).strip()
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AccessRule:
+    mode: str = "off"
+    whitelist: frozenset[str] = frozenset()
+    blacklist: frozenset[str] = frozenset()
+
+    @classmethod
+    def load(cls, config: Any, scope: str) -> AccessRule:
+        mode = str(config.get(f"{scope}_access_mode", "off")).strip().lower()
+        # A malformed restriction must not silently enable unrestricted access.
+        if mode not in {"off", "whitelist", "blacklist"}:
+            return cls("whitelist")
+        return cls(
+            mode,
+            identifiers(config.get(f"{scope}_whitelist")),
+            identifiers(config.get(f"{scope}_blacklist")),
+        )
+
+    def allows(self, identifier: str, bot: str) -> bool:
+        if self.mode == "off":
+            return True
+        aliases = {str(identifier), f"{bot}:{identifier}"}
+        if not aliases.isdisjoint(self.blacklist):
+            return False
+        return self.mode == "blacklist" or not aliases.isdisjoint(self.whitelist)
+
+
 @dataclass(frozen=True, slots=True)
 class Stage:
     after: float = 0
@@ -78,6 +122,8 @@ def stages(value: Any) -> tuple[Stage, ...]:
 @dataclass(frozen=True, slots=True)
 class Settings:
     enabled: bool = True
+    group_access: AccessRule = AccessRule()
+    user_access: AccessRule = AccessRule()
     force_wake_enabled: bool = True
     wake_words: tuple[str, ...] = ()
     pointer_words: tuple[str, ...] = ("你", "我", "他", "她", "它", "bot", "机器人")
@@ -101,6 +147,8 @@ class Settings:
         backend = str(c.get("judge_backend", "auto")).strip().lower()
         return cls(
             enabled=flag(c.get("enabled"), True),
+            group_access=AccessRule.load(c, "group"),
+            user_access=AccessRule.load(c, "user"),
             force_wake_enabled=flag(c.get("force_wake_enabled"), True),
             wake_words=words(c.get("wake_words", [])),
             pointer_words=words(c.get("pointer_words", list(cls().pointer_words))),
