@@ -112,7 +112,13 @@ AstrBot **4.29.4+ / Python 3.12+** 的群聊唤醒与接续插件。沿用“聆
 
 插件唯一标识保留为 `astrbot_plugin_listening`。**同一个 AstrBot 实例只部署一份这个标识的插件。** v1 可以保留在本地作参考，部署 v2 时先停用或移走运行目录中的 v1。
 
-使用发行 ZIP 在 AstrBot 插件管理页上传安装，或将代码放入：
+在 AstrBot 插件管理页选择从链接安装，填写仓库地址：
+
+```text
+https://github.com/dhc316/astrbot_plugin_listening
+```
+
+也可以到 [GitHub Releases](https://github.com/dhc316/astrbot_plugin_listening/releases/latest) 下载发行 ZIP，再通过插件管理页上传安装。手动部署时，将代码放入：
 
 ```text
 AstrBot/data/plugins/astrbot_plugin_listening/
@@ -125,7 +131,7 @@ AstrBot/data/plugins/astrbot_plugin_listening/
     logo.png
 ```
 
-启动 AstrBot 或重载插件。仓库发布后，可通过仓库地址安装；本地测试包不依赖仓库存在。
+启动 AstrBot 或重载插件后，按前面的配置指南填写昵称和判断模型。
 
 ## Jev 与普通 LLM
 
