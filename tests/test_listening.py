@@ -14,9 +14,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-os.environ["ASTRBOT_ROOT"] = tempfile.mkdtemp(prefix="listening_v2_test_")
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 package_root = Path(__file__).resolve().parents[1]
+test_output = package_root / "_validation"
+test_output.mkdir(exist_ok=True)
+os.environ["ASTRBOT_ROOT"] = tempfile.mkdtemp(
+    prefix="listening_v2_test_", dir=test_output
+)
+sys.path.insert(0, str(package_root.parent))
 package_spec = importlib.util.spec_from_file_location(
     "astrbot_plugin_listening_v2",
     package_root / "__init__.py",
