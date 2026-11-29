@@ -1,0 +1,6 @@
+name: astrbot_plugin_listening
+display_name: 聆听 · 唤醒与有界接续
+desc: 群聊唤醒词强制请求，支持 Jev 和普通 LLM 判断、分段检测、可选独占监听及包含首轮的接续上限。
+version: v2.0.0
+author: dhc316
+astrbot_version: ">=4.29.4,<5"

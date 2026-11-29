@@ -1,0 +1,1 @@
+# No third-party dependencies. AstrBot >= 4.29.4 supplies the host APIs.

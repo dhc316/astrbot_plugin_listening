@@ -1,0 +1,155 @@
+{
+  "enabled": {
+    "description": "启用聆听",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后普通群消息不会因本插件的监听器而进入唤醒管道。"
+  },
+  "force_wake_enabled": {
+    "description": "启用唤醒词强制请求",
+    "type": "bool",
+    "default": true,
+    "hint": "群聊命中 wake_words 就发起请求，不受监听窗口、轮次上限和检测频率限制；仍遵守 AstrBot 的权限、安全与模型启用设置。"
+  },
+  "wake_words": {
+    "description": "唤醒词：昵称与别名",
+    "type": "list",
+    "default": [],
+    "hint": "例如：小鲸鱼、鲸鱼娘。支持全角、大小写与零宽字符归一化。"
+  },
+  "pointer_words": {
+    "description": "窗口内的指向词",
+    "type": "list",
+    "default": [
+      "你",
+      "我",
+      "他",
+      "她",
+      "它",
+      "bot",
+      "机器人"
+    ],
+    "hint": "窗口内命中即直接请求；唤醒词自动参与此匹配。中文单字可能误触，可按群习惯删减。"
+  },
+  "listen_window_seconds": {
+    "description": "每次回复后的监听时长（秒）",
+    "type": "int",
+    "default": 180,
+    "hint": "每次接续成功后续满时长。阶梯检测按整条接续链的首次回复计时，续期不重置阶梯。"
+  },
+  "max_rounds": {
+    "description": "一条接续链最多几轮（包含首次）",
+    "type": "int",
+    "default": 3,
+    "hint": "3 = 首次回复 + 最多两次接续；第3轮之后关闭窗口并停止指向词/模型自动接续。1 = 仅强制唤醒，不自动接续。新的明确唤醒可开始新链。"
+  },
+  "block_other_wakes": {
+    "description": "监听窗口内禁用其他唤醒",
+    "type": "bool",
+    "default": false,
+    "hint": "窗口内封锁默认 LLM 与遵循标准请求钩子的其他插件唤醒，包括仅@但未被本插件放行的消息。本插件唤醒词、指向词与模型批准的请求仍可通过。窗口结束后恢复。"
+  },
+  "judge_enabled": {
+    "description": "启用窗口内小模型判断",
+    "type": "bool",
+    "default": true,
+    "hint": "只在未命中指向词且还有接续额度时判断；需填写判断提供商ID。"
+  },
+  "judge_backend": {
+    "description": "判断后端",
+    "type": "string",
+    "default": "auto",
+    "hint": "auto 根据提供商类型选择；jev 使用 AstrBot 判断提供商；llm 使用普通聊天模型。",
+    "options": [
+      "auto",
+      "jev",
+      "llm"
+    ]
+  },
+  "judge_provider_id": {
+    "description": "判断提供商 ID（Jev 或聊天模型）",
+    "type": "string",
+    "default": "",
+    "hint": "填写 AstrBot 模型提供商页面的实际ID。Jev 先在“模型提供商→判断”配置 System One；普通LLM先配置聊天模型。留空不调用判断模型。"
+  },
+  "judge_threshold": {
+    "description": "同意回复的概率门槛",
+    "type": "float",
+    "default": 0.65,
+    "hint": "Jev 使用布尔概率；普通LLM要求明确 reply=true 且 confidence 达标，缺失或非法格式一律跳过。"
+  },
+  "judge_timeout_seconds": {
+    "description": "一轮判断的总超时（秒）",
+    "type": "float",
+    "default": 8,
+    "hint": "等待并发名额、提供商调用均包含在此预算内；超时按不回复处理。"
+  },
+  "judge_concurrency": {
+    "description": "全插件判断并发上限",
+    "type": "int",
+    "default": 4,
+    "hint": "跨群共享限制；直接唤醒词请求不受这个判断队列限制。"
+  },
+  "history_size": {
+    "description": "小模型最近上下文条数",
+    "type": "int",
+    "default": 12,
+    "hint": "2~30。单条最多500字，历史总量另有硬限制，不保存图片字节。"
+  },
+  "max_tracked_chats": {
+    "description": "最多缓存的群聊数",
+    "type": "int",
+    "default": 256,
+    "hint": "硬LRU上限；淘汰状态后旧判断不能回写。群维度按机器人实例ID和群ID隔离。"
+  },
+  "judge_schedule": {
+    "description": "阶梯判断频率",
+    "type": "template_list",
+    "templates": {
+      "stage": {
+        "name": "阶段",
+        "items": {
+          "after_seconds": {
+            "description": "整条接续链开始后几秒进入",
+            "type": "int",
+            "default": 0,
+            "hint": ""
+          },
+          "every_messages": {
+            "description": "至少累计几条无指向词消息（0不限）",
+            "type": "int",
+            "default": 1,
+            "hint": ""
+          },
+          "every_seconds": {
+            "description": "距上次判断至少几秒（0不限）",
+            "type": "float",
+            "default": 0,
+            "hint": ""
+          }
+        }
+      }
+    },
+    "default": [
+      {
+        "__template_key": "stage",
+        "after_seconds": 0,
+        "every_messages": 1,
+        "every_seconds": 0
+      },
+      {
+        "__template_key": "stage",
+        "after_seconds": 30,
+        "every_messages": 3,
+        "every_seconds": 10
+      },
+      {
+        "__template_key": "stage",
+        "after_seconds": 90,
+        "every_messages": 5,
+        "every_seconds": 30
+      }
+    ],
+    "hint": "默认前30秒每条判断；30秒后累计3条且至少10秒；90秒后累计5条且至少30秒。两个条件同时满足才调用。窗口续期不回到第一阶段。"
+  }
+}

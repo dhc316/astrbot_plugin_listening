@@ -1,0 +1,243 @@
+"""Verify real AstrBot loading, pipeline, history and Jev HTTP contracts offline."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+from dataclasses import replace
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / "_validation"
+OUTPUT.mkdir(exist_ok=True)
+RUNTIME = Path(tempfile.mkdtemp(prefix="host_", dir=OUTPUT))
+os.environ["ASTRBOT_ROOT"] = str(RUNTIME)
+sys.path.insert(0, str(RUNTIME))
+PLUGIN = RUNTIME / "data/plugins/astrbot_plugin_listening"
+PLUGIN.mkdir(parents=True)
+for name in (
+    "__init__.py",
+    "main.py",
+    "config.py",
+    "state.py",
+    "judge.py",
+    "metadata.yaml",
+    "_conf_schema.json",
+    "requirements.txt",
+    "logo.png",
+):
+    shutil.copy2(ROOT / name, PLUGIN / name)
+config_dir = RUNTIME / "data/config"
+config_dir.mkdir()
+(config_dir / "astrbot_plugin_listening_config.json").write_text(
+    json.dumps({"wake_words": ["小鲸鱼"], "judge_provider_id": "validation-jev"}),
+    encoding="utf-8",
+)
+
+import httpx  # noqa: E402
+from astrbot.api.event import AstrMessageEvent  # noqa: E402
+from astrbot.api.message_components import At, Plain  # noqa: E402
+from astrbot.api.platform import (  # noqa: E402
+    AstrBotMessage,
+    MessageMember,
+    MessageType,
+    PlatformMetadata,
+)
+from astrbot.api.provider import LLMResponse, Provider  # noqa: E402
+from astrbot.core import LogBroker, astrbot_config, db_helper  # noqa: E402
+from astrbot.core.core_lifecycle import AstrBotCoreLifecycle  # noqa: E402
+from astrbot.core.provider.entities import ProviderMeta, ProviderType  # noqa: E402
+from astrbot.core.provider.sources.system_one_decision_source import (  # noqa: E402
+    SystemOneDecisionProvider,
+)
+
+
+class Event(AstrMessageEvent):
+    def __init__(self, text, user="u1", mention=False):
+        message = AstrBotMessage()
+        message.type = MessageType.GROUP_MESSAGE
+        message.self_id = "bot1"
+        message.session_id = "group1"
+        message.message_id = "validation"
+        message.group_id = "group1"
+        message.sender = MessageMember(user, user)
+        message.message = ([At(qq="bot1")] if mention else []) + [Plain(text)]
+        message.message_str = text
+        message.raw_message = {}
+        super().__init__(
+            text, message, PlatformMetadata("test", "test", "bot1"), "group1"
+        )
+        self.delivered = []
+
+    async def send(self, message):
+        self.delivered.append(message)
+        self._has_send_oper = True
+
+
+class ChatProvider(Provider):
+    def __init__(self, provider_id="validation-chat", judging=False):
+        super().__init__(
+            {"id": provider_id, "type": "openai_chat_completion", "key": ["test"]}, {}
+        )
+        self.set_model("validation-model")
+        self.calls = []
+        self.judging = judging
+
+    def meta(self):
+        return ProviderMeta(
+            id=self.provider_config["id"],
+            model=self.get_model(),
+            type="validation",
+            provider_type=ProviderType.CHAT_COMPLETION,
+        )
+
+    def get_current_key(self):
+        return "test"
+
+    def set_key(self, key):
+        pass
+
+    async def get_models(self):
+        return [self.get_model()]
+
+    async def text_chat(self, prompt=None, **kwargs):
+        self.calls.append({"prompt": prompt, **kwargs})
+        text = '{"reply":true,"confidence":0.91}' if self.judging else "这是验证回复。"
+        return LLMResponse(role="assistant", completion_text=text)
+
+
+async def main():
+    astrbot_config["dashboard"]["enable"] = False
+    astrbot_config["platform"] = []
+    astrbot_config["provider"] = []
+    astrbot_config["provider_sources"] = []
+    astrbot_config["platform_settings"]["rate_limit"]["count"] = 0
+    astrbot_config["provider_settings"]["enable"] = True
+    astrbot_config["provider_settings"]["streaming_response"] = False
+    astrbot_config.save_config()
+    core = AstrBotCoreLifecycle(LogBroker(), db_helper)
+    await core.initialize()
+    try:
+        metadata = next(
+            item
+            for item in core.star_context.get_all_stars()
+            if item.name == "astrbot_plugin_listening"
+        )
+        plugin = metadata.star_cls
+        assert plugin.settings.wake_words == ("小鲸鱼",)
+        pm = core.provider_manager
+        chat = ChatProvider()
+        pm.inst_map["validation-chat"] = chat
+        pm.provider_insts.append(chat)
+        pm.curr_provider_inst = chat
+        wire = []
+
+        def transport(request):
+            body = json.loads(request.content)
+            wire.append(body)
+            assert request.url.path == "/systemone"
+            assert body["model"] == "jev-latest"
+            assert body["questions"]["reply"]["type"] == "noul"
+            return httpx.Response(200, json={"answers": {"reply": {"noul": 0.95}}})
+
+        jev = SystemOneDecisionProvider(
+            {
+                "id": "validation-jev",
+                "type": "system_one_decision",
+                "api_base": "https://validation.invalid",
+                "key": "test",
+            },
+            {},
+            transport=httpx.MockTransport(transport),
+        )
+        pm.inst_map["validation-jev"] = jev
+        pm.decision_provider_insts.append(jev)
+        scheduler = next(iter(core.pipeline_scheduler_mapping.values()))
+        module = importlib.import_module(type(plugin).__module__)
+
+        async def process(text, user="u1", mention=False):
+            event = Event(text, user, mention)
+            await scheduler.execute(event)
+            return event
+
+        first = await process("小鲸鱼")
+        assert len(chat.calls) == 1 and first.delivered
+        assert any(
+            "这是验证回复。" in str(getattr(part, "text", ""))
+            for message in first.delivered
+            for part in message.chain
+        ), "The real pipeline must deliver the model answer, not an error message"
+        await process("你继续", "u2")
+        await process("我还有问题", "u3")
+        state = plugin.store.get(module.group_key(first))
+        assert state.rounds == 3 and state.expires_at == 0
+        await process("你还要继续吗")
+        await process("普通讨论")
+        assert len(chat.calls) == 3 and not wire
+
+        await process("小鲸鱼再来")
+        assert state.rounds == 1 and len(chat.calls) == 4
+        await process("方案怎么安排")
+        assert len(wire) == 1 and len(chat.calls) == 5 and state.rounds == 2
+
+        judge_chat = ChatProvider("validation-judge-chat", judging=True)
+        pm.inst_map["validation-judge-chat"] = judge_chat
+        plugin.judge.settings = replace(
+            plugin.judge.settings,
+            judge_backend="llm",
+            judge_provider_id="validation-judge-chat",
+        )
+        await process("下一步怎么安排")
+        assert len(judge_chat.calls) == 1 and len(chat.calls) == 6
+        assert state.rounds == 3
+
+        await process("小鲸鱼")
+        plugin.settings = replace(
+            plugin.settings, block_other_wakes=True, judge_enabled=False
+        )
+        before = len(chat.calls)
+        await process("普通讨论", mention=True)
+        assert len(chat.calls) == before
+        await process("你继续")
+        assert len(chat.calls) == before + 1
+
+        cid = await core.conversation_manager.get_curr_conversation_id(
+            first.unified_msg_origin
+        )
+        conversation = await core.conversation_manager.get_conversation(
+            first.unified_msg_origin, cid
+        )
+        history = json.loads(conversation.history)
+        assert len(history) >= 2
+        result = {
+            "host_version": "4.29.4",
+            "loaded_plugin": metadata.name,
+            "version": metadata.version,
+            "real_pipeline": True,
+            "three_round_limit": True,
+            "name_wake_after_limit": True,
+            "cross_user_group_window": True,
+            "jev_http_contract": True,
+            "ordinary_llm_adapter": True,
+            "block_external_wake": True,
+            "own_wake_while_blocked": True,
+            "conversation_history_persisted": len(history),
+            "simulated_chat_requests": len(chat.calls),
+            "live_model_calls": 0,
+            "runtime": str(RUNTIME),
+        }
+        (OUTPUT / "host_result.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print("VERIFICATION_RESULT=" + json.dumps(result, ensure_ascii=False))
+    finally:
+        await core.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
