@@ -13,7 +13,7 @@ from .config import Settings, normalize
 from .judge import Judge
 from .state import MESSAGE_CHARS, Chat, Reply, Store
 
-EXTRA = "_listening_v2"
+EXTRA = "_listening"
 FIRST = 1_000_000
 LAST = -1_000_000
 _active = None
@@ -398,7 +398,7 @@ class ListeningPlugin(Star):
         stage = self.settings.stage(max(0, now - chat.started_at))
         state = "开启" if chat.active(now, self.settings.max_rounds) else "关闭"
         yield event.plain_result(
-            f"聆听 v2｜{'启用' if self.settings.enabled else '关闭'}\n"
+            f"聆听｜{'启用' if self.settings.enabled else '关闭'}\n"
             f"轮次：{chat.rounds}/{self.settings.max_rounds}（含首次回复）\n"
             f"监听：{state}，"
             f"剩余 {max(0, int(chat.expires_at - now))} 秒\n"

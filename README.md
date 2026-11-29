@@ -1,8 +1,16 @@
-# 🌊 聆听 v2
+# 🌊 聆听
 
 ![聆听](logo.png)
 
-AstrBot **4.29.4+ / Python 3.12+** 的群聊唤醒与接续插件。沿用“聆听”的名称和图标，运行逻辑独立重写，无额外第三方依赖。
+**叫一声名字，就能接着聊，不用每句话都 @ 机器人。**
+
+聆听让机器人回答后再留意一会儿群聊：有人接着问，它就接话；没有明确叫它时，也可以让小模型判断要不要参与。聊够设定轮数后自动安静，避免一直刷屏。
+
+- **叫名字就回应**：填好昵称和别名，不用每次都 @。
+- **聊上了能接下去**：机器人刚回答完，接着说“你觉得呢”就能继续聊。
+- **该说才说，聊够就停**：可用小模型判断接话时机，也能限制最多聊几轮。
+
+适用于 AstrBot **4.29.4+ / Python 3.12+**，无额外第三方依赖。
 
 ## 先看这里：怎么配置，推荐怎么填
 
@@ -110,7 +118,7 @@ AstrBot **4.29.4+ / Python 3.12+** 的群聊唤醒与接续插件。沿用“聆
 
 ## 安装
 
-插件唯一标识保留为 `astrbot_plugin_listening`。**同一个 AstrBot 实例只部署一份这个标识的插件。** v1 可以保留在本地作参考，部署 v2 时先停用或移走运行目录中的 v1。
+插件标识为 `astrbot_plugin_listening`。同一个 AstrBot 实例安装一份即可。
 
 在 AstrBot 插件管理页选择从链接安装，填写仓库地址：
 
@@ -233,4 +241,4 @@ python -m ruff format --check .
 - [4.29.4 System One / Jev 适配器](https://github.com/AstrBotDevs/AstrBot/blob/v4.29.4/astrbot/core/provider/sources/system_one_decision_source.py)
 - [4.29.4 消息管道](https://github.com/AstrBotDevs/AstrBot/tree/v4.29.4/astrbot/core/pipeline)
 
-MIT License。名称和图标沿用原“聆听”插件，版权见 [LICENSE](LICENSE)。
+MIT License，版权见 [LICENSE](LICENSE)。

@@ -1,7 +1,8 @@
 name: astrbot_plugin_listening
-display_name: 聆听 · 唤醒与有界接续
-desc: 群聊唤醒词强制请求，支持 Jev 和普通 LLM 判断、分段检测、可选独占监听及包含首轮的接续上限。
-version: v2.0.0
+display_name: 聆听
+short_desc: 叫昵称就回应，聊上后不用反复 @，聊够后自动安静。
+desc: 让群聊机器人自然接话：叫昵称就回应，回答后继续留意聊天，不用每句话都 @。支持小模型判断该不该接话，聊够设定轮数就自动安静，避免一直刷屏。
+version: 1.0.0
 author: dhc316
 repo: https://github.com/dhc316/astrbot_plugin_listening
 astrbot_version: ">=4.29.4,<5"

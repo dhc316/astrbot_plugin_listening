@@ -17,17 +17,15 @@ from unittest.mock import AsyncMock, Mock
 package_root = Path(__file__).resolve().parents[1]
 test_output = package_root / "_validation"
 test_output.mkdir(exist_ok=True)
-os.environ["ASTRBOT_ROOT"] = tempfile.mkdtemp(
-    prefix="listening_v2_test_", dir=test_output
-)
+os.environ["ASTRBOT_ROOT"] = tempfile.mkdtemp(prefix="listening_test_", dir=test_output)
 sys.path.insert(0, str(package_root.parent))
 package_spec = importlib.util.spec_from_file_location(
-    "astrbot_plugin_listening_v2",
+    "astrbot_plugin_listening",
     package_root / "__init__.py",
     submodule_search_locations=[str(package_root)],
 )
 package = importlib.util.module_from_spec(package_spec)
-sys.modules["astrbot_plugin_listening_v2"] = package
+sys.modules["astrbot_plugin_listening"] = package
 package_spec.loader.exec_module(package)
 
 from astrbot.api.event import AstrMessageEvent  # noqa: E402
@@ -45,15 +43,15 @@ from astrbot.api.provider import (  # noqa: E402
     ProviderRequest,
 )
 from astrbot.core.provider.decision import DecisionService  # noqa: E402
-from astrbot_plugin_listening_v2.config import Settings, normalize  # noqa: E402
-from astrbot_plugin_listening_v2.judge import Judge, Verdict, parse  # noqa: E402
-from astrbot_plugin_listening_v2.main import (  # noqa: E402
+from astrbot_plugin_listening.config import Settings, normalize  # noqa: E402
+from astrbot_plugin_listening.judge import Judge, Verdict, parse  # noqa: E402
+from astrbot_plugin_listening.main import (  # noqa: E402
     EXTRA,
     EnabledGroups,
     ListeningPlugin,
     group_key,
 )
-from astrbot_plugin_listening_v2.state import Store  # noqa: E402
+from astrbot_plugin_listening.state import Store  # noqa: E402
 
 
 class Event(AstrMessageEvent):

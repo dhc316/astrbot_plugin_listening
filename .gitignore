@@ -8,3 +8,4 @@ _validation/
 original_reference_hashes.json
 *.zip
 *.log
+dist/

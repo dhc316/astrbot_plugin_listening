@@ -7,12 +7,8 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 root = Path(__file__).resolve().parents[1]
-version = next(
-    line.split(":", 1)[1].strip().lstrip("v")
-    for line in (root / "metadata.yaml").read_text(encoding="utf-8").splitlines()
-    if line.startswith("version:")
-)
-output = root.parent / f"astrbot_plugin_listening_v{version}.zip"
+output = root / "dist" / "astrbot_plugin_listening.zip"
+output.parent.mkdir(exist_ok=True)
 files = (
     "__init__.py",
     "main.py",
