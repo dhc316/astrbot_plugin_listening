@@ -1,0 +1,5 @@
+name: validation_chat
+display_name: 验证聊天插件
+desc: Offline test fixture
+version: 1.0.0
+author: tests

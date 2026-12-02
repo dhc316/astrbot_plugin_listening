@@ -5,6 +5,12 @@
     "default": true,
     "hint": "关闭后普通群消息不会因本插件的监听器而进入唤醒管道。"
   },
+  "window_trigger_plugin_blacklist": {
+    "description": "禁止开窗的插件（黑名单）",
+    "type": "list",
+    "default": [],
+    "hint": "一项填一个插件内部名称（推荐，例如 astrbot_plugin_example），也支持插件管理页显示名称。名单内插件仍可正常回复，但回复不会开启/延长监听窗口或增加轮次。留空不限制。自己的昵称唤醒、指向词和小模型接续仍按原规则运行。保存后重载插件。"
+  },
   "group_access_mode": {
     "description": "群聊黑白名单模式",
     "type": "string",

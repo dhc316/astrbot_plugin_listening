@@ -42,7 +42,9 @@ from astrbot.api.provider import (  # noqa: E402
     Provider,
     ProviderRequest,
 )
+from astrbot.core.pipeline.context_utils import call_handler  # noqa: E402
 from astrbot.core.provider.decision import DecisionService  # noqa: E402
+from astrbot.core.star.star import StarMetadata  # noqa: E402
 from astrbot_plugin_listening.config import (  # noqa: E402
     AccessRule,
     Settings,
@@ -701,6 +703,260 @@ class ListeningTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.terminate()
         self.assertEqual(await pending, [])
         self.assertEqual(self.plugin.judges, set())
+
+
+class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
+    make_plugin = ListeningTests.make_plugin
+    external_reply = ListeningTests.external_reply
+    own_reply = ListeningTests.own_reply
+    asyncTearDown = ListeningTests.asyncTearDown
+
+    def setUp(self):
+        self.context = Context()
+        self.clock = [1000.0]
+        self.plugin = self.make_plugin(window_trigger_plugin_blacklist=["utility"])
+        self.utility = StarMetadata(
+            name="utility",
+            author="tester",
+            display_name="工具插件",
+            root_dir_name="astrbot_plugin_utility",
+            module_path="fixture.utility",
+        )
+        self.allowed = StarMetadata(
+            name="chat",
+            author="tester",
+            module_path="fixture.chat",
+        )
+        self.context.get_all_stars = Mock(return_value=[self.utility, self.allowed])
+
+    async def dispatch(self, callbacks, event=None):
+        event = event or Event("功能指令", explicit=True)
+        self.plugin.observe(event)
+        originals = [
+            SimpleNamespace(handler=callback, handler_module_path=metadata.module_path)
+            for metadata, callback in callbacks
+        ]
+        event.set_extra("activated_handlers", originals)
+        for local in event.get_extra("activated_handlers"):
+            async for output in call_handler(event, local.handler):
+                if isinstance(output, ProviderRequest):
+                    await self.plugin.guard_request(event, output)
+                    self.assertFalse(event.is_stopped())
+                    await self.plugin.model_finished(event, response())
+                    event.set_result(event.plain_result("模型回答"))
+                if event.get_result() is not None:
+                    await event.send(event.get_result())
+                    event.clear_result()
+        for original, (_, callback) in zip(originals, callbacks, strict=True):
+            self.assertIs(original.handler, callback)
+        return event
+
+    async def test_blacklisted_direct_send_delivers_without_opening(self):
+        async def direct(event):
+            await event.send(event.plain_result("功能结果"))
+
+        event = await self.dispatch([(self.utility, direct)])
+        self.assertEqual(len(event.delivered), 1)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+
+    async def test_blacklisted_yielded_result_does_not_open(self):
+        async def yielded(event):
+            yield event.plain_result("功能结果")
+
+        event = await self.dispatch([(self.utility, yielded)])
+        self.assertEqual(len(event.delivered), 1)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+
+    async def test_blacklisted_coroutine_return_does_not_open(self):
+        async def returned(event):
+            return event.plain_result("功能结果")
+
+        event = await self.dispatch([(self.utility, returned)])
+        self.assertEqual(len(event.delivered), 1)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+
+    async def test_blacklisted_stream_does_not_open(self):
+        async def streaming(event):
+            async def chunks():
+                yield event.plain_result("第一段")
+                yield event.plain_result("第二段")
+
+            await event.send_streaming(chunks())
+
+        event = await self.dispatch([(self.utility, streaming)])
+        self.assertEqual(len(event.delivered), 2)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+
+    async def test_blacklisted_llm_factory_request_does_not_open(self):
+        async def model(event):
+            yield event.request_llm(prompt="功能请求")
+
+        event = await self.dispatch([(self.utility, model)])
+        self.assertEqual(len(event.delivered), 1)
+        self.assertIsNone(event.get_extra(EXTRA).reply)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+
+    async def test_blacklisted_manual_llm_request_does_not_open(self):
+        async def model(event):
+            yield ProviderRequest(prompt="功能请求")
+
+        event = await self.dispatch([(self.utility, model)])
+        self.assertEqual(len(event.delivered), 1)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+
+    async def test_blacklisted_reply_does_not_renew_or_consume_round(self):
+        first = await self.external_reply()
+        chat = first.get_extra(EXTRA).chat
+        before = (chat.rounds, chat.expires_at, chat.chain, chat.last_bot)
+        self.clock[0] += 30
+
+        async def yielded(event):
+            yield event.plain_result("功能结果")
+
+        await self.dispatch([(self.utility, yielded)], Event())
+        self.assertEqual(
+            before, (chat.rounds, chat.expires_at, chat.chain, chat.last_bot)
+        )
+
+    async def test_mixed_plugins_attribute_only_their_own_replies(self):
+        for blocked_first in (True, False):
+            with self.subTest(blocked_first=blocked_first):
+                self.plugin.store.reset("bot1:g1")
+
+                async def blocked(event):
+                    yield event.plain_result("功能结果")
+
+                async def allowed(event):
+                    yield event.plain_result("正常对话")
+
+                callbacks = [(self.utility, blocked), (self.allowed, allowed)]
+                if not blocked_first:
+                    callbacks.reverse()
+                event = await self.dispatch(callbacks)
+                self.assertEqual(len(event.delivered), 2)
+                chat = event.get_extra(EXTRA).chat
+                self.assertEqual(chat.rounds, 1)
+                self.assertEqual(chat.last_bot, "正常对话")
+
+    async def test_silent_blacklisted_listener_does_not_block_default_model(self):
+        async def silent(event):
+            return None
+
+        event = await self.dispatch([(self.utility, silent)])
+        await self.plugin.guard_request(event, ProviderRequest(prompt="正常请求"))
+        await self.plugin.model_finished(event, response())
+        await event.send(event.plain_result("正常回答"))
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
+
+    async def test_all_documented_plugin_names_are_exact_matches(self):
+        async def yielded(event):
+            yield event.plain_result("功能结果")
+
+        for alias in (
+            "UTILITY",
+            "工具插件",
+            "astrbot_plugin_utility",
+            "tester/utility",
+        ):
+            with self.subTest(alias=alias):
+                self.plugin.settings = replace(
+                    self.plugin.settings,
+                    trigger_plugin_blacklist=Settings.load(
+                        {"window_trigger_plugin_blacklist": [alias]}
+                    ).trigger_plugin_blacklist,
+                )
+                event = await self.dispatch([(self.utility, yielded)])
+                self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+        self.plugin.settings = replace(
+            self.plugin.settings, trigger_plugin_blacklist=frozenset({"util"})
+        )
+        event = await self.dispatch([(self.utility, yielded)])
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
+
+    async def test_background_send_retains_its_plugin_origin(self):
+        release = asyncio.Event()
+        tasks = []
+
+        async def background(event):
+            async def later():
+                await release.wait()
+                await event.send(event.plain_result("延迟功能结果"))
+
+            tasks.append(asyncio.create_task(later()))
+
+        event = await self.dispatch([(self.utility, background)])
+        release.set()
+        await asyncio.gather(*tasks)
+        self.assertEqual(len(event.delivered), 1)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+        other = await self.external_reply(Event(group="g2", explicit=True))
+        self.assertEqual(other.get_extra(EXTRA).chat.rounds, 1)
+
+    async def test_cancellation_cleans_attribution_without_changing_registry(self):
+        started = asyncio.Event()
+
+        async def waiting(event):
+            started.set()
+            await asyncio.Event().wait()
+
+        event = Event()
+        task = asyncio.create_task(self.dispatch([(self.utility, waiting)], event))
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(event.get_extra(EXTRA).triggers.blocked())
+        other = await self.external_reply()
+        self.assertEqual(other.get_extra(EXTRA).chat.rounds, 1)
+
+    async def test_plugin_error_reply_does_not_open_window(self):
+        async def failing(event):
+            raise ValueError("功能失败")
+
+        event = Event(explicit=True)
+        with self.assertRaises(ValueError):
+            await self.dispatch([(self.utility, failing)], event)
+        await event.send(event.plain_result("功能插件错误提示"))
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+
+    async def test_empty_blacklist_preserves_original_event_handlers(self):
+        self.plugin.settings = replace(
+            self.plugin.settings, trigger_plugin_blacklist=frozenset()
+        )
+
+        async def yielded(event):
+            yield event.plain_result("功能结果")
+
+        event = await self.dispatch([(self.utility, yielded)])
+        self.assertIs(event.get_extra("activated_handlers")[0].handler, yielded)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
+
+    async def test_hook_direct_send_uses_actual_plugin_module(self):
+        namespace = {"__name__": "fixture.utility.hooks"}
+        exec(
+            "async def hook(event):\n"
+            "    await event.send(event.plain_result('hook output'))\n",
+            namespace,
+        )
+        event = Event()
+        self.plugin.observe(event)
+        await namespace["hook"](event)
+        self.assertEqual(len(event.delivered), 1)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+
+    async def test_allowed_hook_reply_is_not_misattributed_to_blocked_handler(self):
+        namespace = {"__name__": "fixture.chat.hooks"}
+        exec(
+            "async def hook(event):\n"
+            "    await event.send(event.plain_result('allowed hook'))\n",
+            namespace,
+        )
+
+        async def blocked(event):
+            await namespace["hook"](event)
+
+        event = await self.dispatch([(self.utility, blocked)])
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
 
 
 class JudgeTests(unittest.IsolatedAsyncioTestCase):

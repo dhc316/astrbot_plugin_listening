@@ -26,12 +26,16 @@ for name in (
     "config.py",
     "state.py",
     "judge.py",
+    "triggers.py",
     "metadata.yaml",
     "_conf_schema.json",
     "requirements.txt",
     "logo.png",
 ):
     shutil.copy2(ROOT / name, PLUGIN / name)
+for fixture in (ROOT / "tests/fixtures").iterdir():
+    if fixture.is_dir() and fixture.name.startswith("validation_"):
+        shutil.copytree(fixture, RUNTIME / "data/plugins" / fixture.name)
 config_dir = RUNTIME / "data/config"
 config_dir.mkdir()
 (config_dir / "astrbot_plugin_listening_config.json").write_text(
@@ -55,6 +59,10 @@ from astrbot.core.provider.entities import ProviderMeta, ProviderType  # noqa: E
 from astrbot.core.provider.sources.system_one_decision_source import (  # noqa: E402
     SystemOneDecisionProvider,
 )
+from astrbot.core.star.star_handler import (  # noqa: E402
+    EventType,
+    star_handlers_registry,
+)
 
 
 class Event(AstrMessageEvent):
@@ -77,6 +85,10 @@ class Event(AstrMessageEvent):
     async def send(self, message):
         self.delivered.append(message)
         self._has_send_oper = True
+
+    async def send_streaming(self, generator, use_fallback=False):
+        async for message in generator:
+            await self.send(message)
 
 
 class ChatProvider(Provider):
@@ -238,6 +250,58 @@ async def main():
         denied = await process("小鲸鱼", "u1")
         assert len(chat.calls) == before + 2 and not denied.delivered
 
+        plugin.settings = replace(
+            plugin.settings,
+            group_access=rule(),
+            user_access=rule(),
+            block_other_wakes=False,
+            judge_enabled=False,
+            trigger_plugin_blacklist=frozenset({"validation_utility"}),
+        )
+        plugin.store.reset(module.group_key(first))
+        state = plugin.store.get(module.group_key(first))
+        registered = [
+            (handler, handler.handler)
+            for handler in star_handlers_registry.get_handlers_by_event_type(
+                EventType.AdapterMessageEvent
+            )
+        ]
+        before = len(chat.calls)
+        for command in (
+            "utility_yield",
+            "utility_return",
+            "utility_direct",
+            "utility_stream",
+            "utility_model",
+            "utility_manual_model",
+            "utility_high",
+        ):
+            event = await process("/" + command)
+            assert event.delivered, f"Blacklisting must not disable {command}"
+            assert state.rounds == 0 and state.expires_at == 0, command
+            assert not event.get_extra(module.EXTRA).triggers.blocked()
+        assert len(chat.calls) == before + 2
+        await process("/utility_allowed")
+        assert state.rounds == 1
+        snapshot = (state.rounds, state.chain, state.expires_at, state.last_bot)
+        await process("/utility_direct")
+        assert snapshot == (state.rounds, state.chain, state.expires_at, state.last_bot)
+
+        plugin.store.reset(module.group_key(first))
+        mixed = await process("/utility_mixed")
+        state = plugin.store.get(module.group_key(first))
+        assert len(mixed.delivered) == 2
+        assert state.rounds == 1 and state.last_bot == "正常聊天回复：mixed"
+        plugin.store.reset(module.group_key(first))
+        before = len(chat.calls)
+        normal = await process("listener_only", mention=True)
+        state = plugin.store.get(module.group_key(first))
+        assert normal.delivered and len(chat.calls) == before + 1
+        assert state.rounds == 1
+        await process("小鲸鱼")
+        assert state.rounds == 1 and len(chat.calls) == before + 2
+        assert all(handler.handler is original for handler, original in registered)
+
         cid = await core.conversation_manager.get_curr_conversation_id(
             first.unified_msg_origin
         )
@@ -263,6 +327,14 @@ async def main():
             "empty_whitelist_denies": True,
             "denied_events_not_observed": True,
             "external_wake_preserved_for_denied_events": True,
+            "plugin_trigger_blacklist": True,
+            "blacklisted_plugin_delivery_preserved": True,
+            "blacklisted_plugin_no_renewal": True,
+            "blacklisted_plugin_llm_and_streaming": True,
+            "mixed_plugin_reply_attribution": True,
+            "silent_listener_does_not_block_default_chat": True,
+            "high_priority_plugin_excluded": True,
+            "registered_handlers_unchanged": True,
             "conversation_history_persisted": len(history),
             "simulated_chat_requests": len(chat.calls),
             "live_model_calls": 0,

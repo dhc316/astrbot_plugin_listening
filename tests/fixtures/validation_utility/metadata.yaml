@@ -1,0 +1,5 @@
+name: validation_utility
+display_name: 验证功能插件
+desc: Offline test fixture
+version: 1.0.0
+author: tests

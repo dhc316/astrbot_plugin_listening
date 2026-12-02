@@ -124,6 +124,7 @@ class Settings:
     enabled: bool = True
     group_access: AccessRule = AccessRule()
     user_access: AccessRule = AccessRule()
+    trigger_plugin_blacklist: frozenset[str] = frozenset()
     force_wake_enabled: bool = True
     wake_words: tuple[str, ...] = ()
     pointer_words: tuple[str, ...] = ("你", "我", "他", "她", "它", "bot", "机器人")
@@ -149,6 +150,10 @@ class Settings:
             enabled=flag(c.get("enabled"), True),
             group_access=AccessRule.load(c, "group"),
             user_access=AccessRule.load(c, "user"),
+            trigger_plugin_blacklist=frozenset(
+                normalize(value)
+                for value in identifiers(c.get("window_trigger_plugin_blacklist"))
+            ),
             force_wake_enabled=flag(c.get("force_wake_enabled"), True),
             wake_words=words(c.get("wake_words", [])),
             pointer_words=words(c.get("pointer_words", list(cls().pointer_words))),

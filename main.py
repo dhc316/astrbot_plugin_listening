@@ -12,6 +12,7 @@ from astrbot.api.star import Context, Star
 from .config import Settings, normalize
 from .judge import Judge
 from .state import MESSAGE_CHARS, Chat, Reply, Store
+from .triggers import TriggerTracker
 
 EXTRA = "_listening"
 FIRST = 1_000_000
@@ -44,6 +45,7 @@ def has_content(message) -> bool:
 @dataclass(slots=True)
 class Observation:
     chat: Chat
+    triggers: TriggerTracker
     explicit: bool = False
     initial_chain: int = 0
     initially_active: bool = False
@@ -120,16 +122,32 @@ class ListeningPlugin(Star):
         chat = self.store.get(group_key(event))
         observation = Observation(
             chat,
+            TriggerTracker(
+                event, self.context, lambda: self.settings.trigger_plugin_blacklist
+            ),
             explicit=bool(event.is_at_or_wake_command),
             initial_chain=chat.chain,
             initially_active=chat.active(self.clock(), self.settings.max_rounds),
         )
         event.set_extra(EXTRA, observation)
+        set_extra = event.set_extra
+
+        def observed_extra(key, value):
+            if key == "activated_handlers":
+                value = observation.triggers.handlers(value)
+            return set_extra(key, value)
+
+        event.set_extra = observed_extra
+        # Also support observation installed after the waking stage.
+        handlers = event.get_extra("activated_handlers")
+        if handlers is not None:
+            event.set_extra("activated_handlers", handlers)
         send = event.send
 
         async def observed_send(message, *args, **kwargs):
+            blocked = observation.triggers.blocked()
             result = await send(message, *args, **kwargs)
-            if self.eligible(event) and has_content(message):
+            if not blocked and self.eligible(event) and has_content(message):
                 self.sent(observation, chain_text(message))
             return result
 
@@ -138,6 +156,7 @@ class ListeningPlugin(Star):
             streaming = event.send_streaming
 
             async def observed_streaming(generator, *args, **kwargs):
+                blocked = observation.triggers.blocked()
                 seen = False
                 parts = []
 
@@ -159,7 +178,7 @@ class ListeningPlugin(Star):
                     raise
                 finally:
                     observation.stream_depth -= 1
-                if seen and self.eligible(event):
+                if seen and not blocked and self.eligible(event):
                     self.sent(observation, "".join(parts)[:MESSAGE_CHARS])
                 return result
 
@@ -171,6 +190,7 @@ class ListeningPlugin(Star):
         if (
             self.closed
             or observation.ignore
+            or observation.triggers.blocked()
             or not self.store.current(observation.chat)
         ):
             return
@@ -387,6 +407,8 @@ class ListeningPlugin(Star):
             event.should_call_llm(True)
             event.stop_event()
             return
+        if observation.triggers.blocked():
+            return
         observation.reply = self.external_reply(observation)
 
     @filter.on_llm_response(priority=LAST)
@@ -395,6 +417,8 @@ class ListeningPlugin(Star):
         if not self.eligible(event):
             return
         observation = self.observe(event)
+        if observation.triggers.blocked():
+            return
         reply = observation.reply
         if reply is None:
             reply = self.external_reply(observation)
@@ -426,12 +450,14 @@ class ListeningPlugin(Star):
         stage = self.settings.stage(max(0, now - chat.started_at))
         state = "开启" if chat.active(now, self.settings.max_rounds) else "关闭"
         modes = {"off": "不限制", "whitelist": "白名单", "blacklist": "黑名单"}
+        blocked = "、".join(sorted(self.settings.trigger_plugin_blacklist)) or "无"
         yield event.plain_result(
             f"聆听·自动连续对话｜{'启用' if self.settings.enabled else '关闭'}\n"
             f"群 ID：{event.get_group_id()}；用户 ID：{event.get_sender_id()}\n"
             f"机器人实例 ID：{event.get_platform_id()}\n"
             f"群聊范围：{modes[self.settings.group_access.mode]}；"
             f"用户范围：{modes[self.settings.user_access.mode]}\n"
+            f"禁止开窗的插件：{blocked}\n"
             f"轮次：{chat.rounds}/{self.settings.max_rounds}（含首次回复）\n"
             f"监听：{state}，"
             f"剩余 {max(0, int(chat.expires_at - now))} 秒\n"

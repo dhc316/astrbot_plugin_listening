@@ -15,6 +15,7 @@ files = (
     "config.py",
     "state.py",
     "judge.py",
+    "triggers.py",
     "metadata.yaml",
     "_conf_schema.json",
     "requirements.txt",
