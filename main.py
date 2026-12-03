@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from astrbot.api.event import AstrMessageEvent, ResultContentType, filter
@@ -19,6 +20,9 @@ EXTRA = "_listening"
 FIRST = 1_000_000
 LAST = -1_000_000
 _active = None
+_transport_stream: ContextVar[Reply | None] = ContextVar(
+    "listening_stream", default=None
+)
 
 
 def group_key(event) -> str:
@@ -134,6 +138,17 @@ class ListeningPlugin(Star):
         event.set_extra(EXTRA, observation)
         return observation
 
+    def can_deliver(self, event, observation, reply):
+        """Only automatic follow-ups can lose their slot while awaiting output."""
+        if reply is None or reply.kind != "auto":
+            return True
+        return (
+            reply is observation.reply
+            and self.eligible(event)
+            and self.store.current(reply.chat)
+            and (reply.committed or self.store.valid(reply, self.clock()))
+        )
+
     def watch_delivery(self, event, observation):
         if observation.watching:
             return
@@ -142,6 +157,12 @@ class ListeningPlugin(Star):
 
         async def observed_send(message, *args, **kwargs):
             reply = getattr(message, "_listening_delivery", None)
+            # Some adapters buffer stream chunks, then call event.send themselves.
+            owner = reply
+            if owner is None and streaming_response_event.get() is event:
+                owner = _transport_stream.get()
+            if not self.can_deliver(event, observation, owner):
+                return None
             result = await send(message, *args, **kwargs)
             if (
                 reply is not None
@@ -169,6 +190,9 @@ class ListeningPlugin(Star):
             async def tracked():
                 nonlocal seen, complete
                 async for chunk in generator:
+                    if not self.can_deliver(event, observation, reply):
+                        # Drain the host generator so model finalizers still run.
+                        continue
                     if getattr(chunk, "type", None) not in {
                         "reasoning",
                         "break",
@@ -181,7 +205,11 @@ class ListeningPlugin(Star):
                     yield chunk
                 complete = True
 
-            sent = await streaming(tracked(), *args, **kwargs)
+            token = _transport_stream.set(reply)
+            try:
+                sent = await streaming(tracked(), *args, **kwargs)
+            finally:
+                _transport_stream.reset(token)
             if seen and complete and reply is observation.reply:
                 self.delivered(event, reply)
             return sent
@@ -209,11 +237,7 @@ class ListeningPlugin(Star):
                 self.store.commit(reply, self.clock())
         if not result.is_llm_result():
             return
-        if (
-            reply.kind == "auto"
-            and not reply.committed
-            and not self.store.valid(reply, self.clock())
-        ):
+        if not self.can_deliver(event, observation, reply):
             # A different answer took the final round while this model was running.
             event.clear_result()
             return

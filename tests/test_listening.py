@@ -12,7 +12,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 package_root = Path(__file__).resolve().parents[1]
 test_output = package_root / "_validation"
@@ -45,6 +45,9 @@ from astrbot.api.provider import (  # noqa: E402
 from astrbot.core.pipeline.context_utils import call_handler  # noqa: E402
 from astrbot.core.platform.astr_message_event import (  # noqa: E402
     streaming_response_event,
+)
+from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (  # noqa: E402
+    AiocqhttpMessageEvent,
 )
 from astrbot.core.provider.decision import DecisionService  # noqa: E402
 from astrbot.core.star.star import StarMetadata  # noqa: E402
@@ -445,6 +448,187 @@ class ListeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(event.get_result())
         self.assertEqual(event.get_extra(EXTRA).chat.rounds, 3)
         await generator.aclose()
+
+    async def test_quota_taken_after_decoration_before_send(self):
+        await self.external_reply()
+        await self.own_reply(Event("你继续"))
+        event = Event("你继续")
+        generator = self.plugin.listen(event)
+        try:
+            await self.plugin.guard_request(event, await anext(generator))
+            await self.plugin.model_finished(event, response())
+            result = event.plain_result("迟到的接话").set_result_content_type(
+                ResultContentType.LLM_RESULT
+            )
+            event.set_result(result)
+            await self.plugin.tag_delivery(event)
+            segment = result.derive(result.chain)
+            await self.external_reply(Event("明确唤醒", explicit=True))
+            await event.send(segment)
+            self.assertEqual(event.delivered, [])
+            self.assertEqual(event.get_extra(EXTRA).chat.rounds, 3)
+        finally:
+            await generator.aclose()
+
+    async def test_counted_segmented_answer_can_finish_after_next_name_wake(self):
+        await self.external_reply()
+        await self.own_reply(Event("你继续"))
+        event = Event("你再说")
+        gen = self.plugin.listen(event)
+        try:
+            await self.plugin.guard_request(event, await anext(gen))
+            await self.plugin.model_finished(event, response("上下两段"))
+            result = event.plain_result("上下两段").set_result_content_type(
+                ResultContentType.LLM_RESULT
+            )
+            event.set_result(result)
+            await self.plugin.tag_delivery(event)
+            await event.send(result.derive([Plain("上段")]))
+            chat = event.get_extra(EXTRA).chat
+            self.assertEqual(chat.rounds, 3)
+            await self.own_reply(Event("小鲸鱼"))
+            await event.send(result.derive([Plain("下段")]))
+            self.assertEqual(
+                [part.get_plain_text() for part in event.delivered], ["上段", "下段"]
+            )
+            self.assertEqual(chat.rounds, 1)
+        finally:
+            await gen.aclose()
+
+    async def test_onebot_stream_flush_checks_quota_in_both_modes(self):
+        async def chunks(event, final_round_taken):
+            yield event.plain_result("一段没有句号的回答")
+            if final_round_taken:
+                await self.external_reply(Event("明确唤醒", explicit=True))
+            await self.plugin.model_finished(event, response("一段没有句号的回答"))
+
+        with patch(
+            "astrbot.core.platform.astr_message_event.Metric.upload",
+            new_callable=AsyncMock,
+        ):
+            for fallback in (False, True):
+                for final_round_taken in (False, True):
+                    with self.subTest(
+                        fallback=fallback, final_round_taken=final_round_taken
+                    ):
+                        self.plugin.store.clear()
+                        await self.external_reply()
+                        await self.own_reply(Event("你继续"))
+                        source = Event("你继续")
+                        event = AiocqhttpMessageEvent(
+                            source.message_str,
+                            source.message_obj,
+                            source.platform_meta,
+                            source.session_id,
+                            bot=Mock(),
+                        )
+                        event.send_message = AsyncMock()
+                        gen = self.plugin.listen(event)
+                        token = streaming_response_event.set(event)
+                        try:
+                            await self.plugin.guard_request(event, await anext(gen))
+                            event.set_result(
+                                event.make_result().set_result_content_type(
+                                    ResultContentType.STREAMING_RESULT
+                                )
+                            )
+
+                            await event.send_streaming(
+                                chunks(event, final_round_taken), use_fallback=fallback
+                            )
+                            self.assertEqual(
+                                event.send_message.await_count,
+                                int(not final_round_taken),
+                            )
+                            self.assertEqual(event.get_extra(EXTRA).chat.rounds, 3)
+                        finally:
+                            streaming_response_event.reset(token)
+                            await gen.aclose()
+
+    async def test_buffered_stream_loses_final_round_before_transport_send(self):
+        await self.external_reply()
+        await self.own_reply(Event("你继续"))
+        event = Event("你继续")
+
+        async def buffered(chunks):
+            buffered_chunks = [chunk async for chunk in chunks]
+            await self.external_reply(Event("明确唤醒", explicit=True))
+            for chunk in buffered_chunks:
+                await event.send(chunk)
+
+        event.send_streaming = buffered
+        gen = self.plugin.listen(event)
+        try:
+            await self.plugin.guard_request(event, await anext(gen))
+            event.set_result(
+                event.make_result().set_result_content_type(
+                    ResultContentType.STREAMING_RESULT
+                )
+            )
+
+            async def chunks():
+                yield event.plain_result("已经缓冲，还没发送")
+
+            token = streaming_response_event.set(event)
+            try:
+                await event.send_streaming(chunks())
+            finally:
+                streaming_response_event.reset(token)
+            self.assertEqual(event.delivered, [])
+            self.assertEqual(event.get_extra(EXTRA).chat.rounds, 3)
+        finally:
+            await gen.aclose()
+
+    async def test_partial_stream_transport_failure_does_not_open_window(self):
+        event = Event(explicit=True)
+        await self.plugin.guard_request(event, ProviderRequest())
+
+        async def chunks():
+            yield event.plain_result("第一段")
+            await self.plugin.model_finished(event, response("第一段第二段"))
+            event.fail_send = True
+            yield event.plain_result("第二段")
+
+        event.set_result(
+            event.make_result().set_result_content_type(
+                ResultContentType.STREAMING_RESULT
+            )
+        )
+        token = streaming_response_event.set(event)
+        try:
+            with self.assertRaises(OSError):
+                await event.send_streaming(chunks())
+        finally:
+            streaming_response_event.reset(token)
+        self.assertEqual(len(event.delivered), 1)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+
+    async def test_window_timeout_before_and_after_request_admission(self):
+        self.plugin = self.make_plugin(listen_window_seconds=5)
+        for already_admitted in (False, True):
+            with self.subTest(already_admitted=already_admitted):
+                self.plugin.store.clear()
+                await self.external_reply()
+                event = Event("你继续")
+                gen = self.plugin.listen(event)
+                try:
+                    request = await anext(gen)
+                    if already_admitted:
+                        await self.plugin.guard_request(event, request)
+                    self.clock[0] += 6
+                    if already_admitted:
+                        await self.plugin.model_finished(event, response())
+                        await deliver_model(self.plugin, event)
+                        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 2)
+                        self.assertEqual(
+                            event.get_extra(EXTRA).chat.expires_at, self.clock[0] + 5
+                        )
+                    else:
+                        await self.plugin.guard_request(event, request)
+                        self.assertTrue(event.is_stopped())
+                        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
+                finally:
+                    await gen.aclose()
 
     async def test_error_model_and_successful_function_message_cannot_open(self):
         event = Event(explicit=True)

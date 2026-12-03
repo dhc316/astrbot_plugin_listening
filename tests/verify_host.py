@@ -66,11 +66,11 @@ from astrbot.core.star.star_handler import (  # noqa: E402
 
 
 class Event(AstrMessageEvent):
-    def __init__(self, text, user="u1", mention=False):
+    def __init__(self, text, user="u1", mention=False, session="group1"):
         message = AstrBotMessage()
         message.type = MessageType.GROUP_MESSAGE
         message.self_id = "bot1"
-        message.session_id = "group1"
+        message.session_id = session
         message.message_id = "validation"
         message.group_id = "group1"
         message.sender = MessageMember(user, user)
@@ -78,7 +78,7 @@ class Event(AstrMessageEvent):
         message.message_str = text
         message.raw_message = {}
         super().__init__(
-            text, message, PlatformMetadata("test", "test", "bot1"), "group1"
+            text, message, PlatformMetadata("test", "test", "bot1"), session
         )
         self.delivered = []
 
@@ -330,6 +330,35 @@ async def main():
         assert chat.streams == 1 and stream_event.delivered
         assert state.rounds == 1 and state.last_bot == "这是流式回复"
 
+        # Separate per-user SDK sessions can generate concurrently in the same group.
+        await process("你继续")
+        assert state.rounds == 2
+        started, release = asyncio.Event(), asyncio.Event()
+        original_stream = chat.text_chat_stream
+
+        async def slow_stream(*args, **kwargs):
+            started.set()
+            await release.wait()
+            async for chunk in original_stream(*args, **kwargs):
+                yield chunk
+
+        chat.text_chat_stream = slow_stream
+        late = Event("你继续", user="u2", session="group1:u2")
+        late.set_extra("enable_streaming", True)
+        async with asyncio.timeout(12):
+            task = asyncio.create_task(scheduler.execute(late))
+            try:
+                await started.wait()
+                winner = Event("小鲸鱼", user="u3", session="group1:u3")
+                await scheduler.execute(winner)
+                assert winner.delivered and state.rounds == 3
+            finally:
+                release.set()
+                await task
+                chat.text_chat_stream = original_stream
+        assert late.delivered == [], "stale automatic stream delivered after cap"
+        assert state.rounds == 3 and state.expires_at == 0
+
         cid = await core.conversation_manager.get_curr_conversation_id(
             first.unified_msg_origin
         )
@@ -345,7 +374,11 @@ async def main():
             "real_pipeline": True,
             "three_round_limit": True,
             "last_round_concurrent_senders": 12,
-            "successful_streamed_model_replies": chat.streams,
+            "simulated_stream_requests": chat.streams,
+            "successful_streamed_model_replies": sum(
+                bool(event.delivered) for event in (stream_event, late)
+            ),
+            "stale_stream_suppressed_after_cap": not late.delivered,
             "name_wake_after_limit": True,
             "cross_user_group_window": True,
             "jev_http_contract": True,
