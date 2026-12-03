@@ -98,6 +98,7 @@ class ChatProvider(Provider):
         )
         self.set_model("validation-model")
         self.calls = []
+        self.streams = 0
         self.judging = judging
 
     def meta(self):
@@ -121,6 +122,12 @@ class ChatProvider(Provider):
         self.calls.append({"prompt": prompt, **kwargs})
         text = '{"reply":true,"confidence":0.91}' if self.judging else "这是验证回复。"
         return LLMResponse(role="assistant", completion_text=text)
+
+    async def text_chat_stream(self, prompt=None, **kwargs):
+        self.streams += 1
+        for word in ("这是", "流式回复"):
+            yield LLMResponse(role="assistant", completion_text=word, is_chunk=True)
+        yield LLMResponse(role="assistant", completion_text="这是流式回复")
 
 
 async def main():
@@ -245,7 +252,7 @@ async def main():
         # Access denial only affects this plugin, including its wake-block switch.
         external = await process("普通讨论", "u1", mention=True)
         assert len(chat.calls) == before + 2 and external.delivered
-        assert state.rounds == 1
+        assert state.rounds == 3
         plugin.settings = replace(plugin.settings, group_access=rule("whitelist"))
         denied = await process("小鲸鱼", "u1")
         assert len(chat.calls) == before + 2 and not denied.delivered
@@ -279,9 +286,10 @@ async def main():
             event = await process("/" + command)
             assert event.delivered, f"Blacklisting must not disable {command}"
             assert state.rounds == 0 and state.expires_at == 0, command
-            assert not event.get_extra(module.EXTRA).triggers.blocked()
         assert len(chat.calls) == before + 2
         await process("/utility_allowed")
+        assert state.rounds == 0
+        await process("小鲸鱼")
         assert state.rounds == 1
         snapshot = (state.rounds, state.chain, state.expires_at, state.last_bot)
         await process("/utility_direct")
@@ -291,7 +299,7 @@ async def main():
         mixed = await process("/utility_mixed")
         state = plugin.store.get(module.group_key(first))
         assert len(mixed.delivered) == 2
-        assert state.rounds == 1 and state.last_bot == "正常聊天回复：mixed"
+        assert state.rounds == 0 and not state.last_bot
         plugin.store.reset(module.group_key(first))
         before = len(chat.calls)
         normal = await process("listener_only", mention=True)
@@ -299,8 +307,28 @@ async def main():
         assert normal.delivered and len(chat.calls) == before + 1
         assert state.rounds == 1
         await process("小鲸鱼")
-        assert state.rounds == 1 and len(chat.calls) == before + 2
+        assert state.rounds == 2 and len(chat.calls) == before + 2
         assert all(handler.handler is original for handler, original in registered)
+
+        chain = state.chain
+        await process("小鲸鱼再说一句")
+        assert state.rounds == 3 and state.chain == chain and state.expires_at == 0
+        before = len(chat.calls)
+        await asyncio.gather(*(process("你继续", str(i)) for i in range(12)))
+        assert len(chat.calls) == before
+        await process("小鲸鱼")
+        assert state.rounds == 1 and state.chain != chain
+        await process("你继续")
+        before = len(chat.calls)
+        await asyncio.gather(*(process("你说呢", str(i)) for i in range(12)))
+        assert len(chat.calls) == before + 1 and state.rounds == 3
+        assert state.expires_at == 0
+
+        stream_event = Event("小鲸鱼")
+        stream_event.set_extra("enable_streaming", True)
+        await scheduler.execute(stream_event)
+        assert chat.streams == 1 and stream_event.delivered
+        assert state.rounds == 1 and state.last_bot == "这是流式回复"
 
         cid = await core.conversation_manager.get_curr_conversation_id(
             first.unified_msg_origin
@@ -316,6 +344,8 @@ async def main():
             "version": metadata.version,
             "real_pipeline": True,
             "three_round_limit": True,
+            "last_round_concurrent_senders": 12,
+            "successful_streamed_model_replies": chat.streams,
             "name_wake_after_limit": True,
             "cross_user_group_window": True,
             "jev_http_contract": True,

@@ -17,6 +17,8 @@ class Chat:
     key: str
     version: int
     chain: int = 0
+    parent_chain: int = -1
+    capped_until: float = 0
     started_at: float = 0
     expires_at: float = 0
     rounds: int = 0
@@ -26,10 +28,14 @@ class Chat:
     last_judge: float | None = None
     since_judge: int = 0
     last_bot: str = ""
+    last_reason: str = ""
     history: deque = field(default_factory=deque)
 
     def active(self, now: float, limit: int) -> bool:
         return self.expires_at > now and self.rounds < limit
+
+    def capped(self, now: float) -> bool:
+        return self.capped_until > now
 
     def available(self, now: float, limit: int) -> bool:
         if self.pending is not None and self.pending_until <= now:
@@ -52,8 +58,8 @@ class Reply:
     token: int
     chain: int
     sent: bool = False
-    model_done: bool = False
     model_ok: bool = False
+    reason: str = ""
     committed: bool = False
     text: str = ""
 
@@ -95,13 +101,18 @@ class Store:
     def valid(self, reply: Reply, now: float) -> bool:
         if not self.current(reply.chat):
             return False
-        if reply.kind in {"auto", "external_auto"} and (
+        if reply.kind in {"auto", "continuation"} and (
             reply.chat.chain != reply.chain
             or reply.chat.rounds >= self.settings.max_rounds
         ):
             return False
         return reply.kind != "auto" or (
             reply.chat.pending == reply.token and reply.chat.pending_until > now
+        )
+
+    def can_submit(self, reply: Reply, now: float) -> bool:
+        return self.valid(reply, now) and reply.chat.active(
+            now, self.settings.max_rounds
         )
 
     def release(self, reply: Reply) -> None:
@@ -111,13 +122,23 @@ class Store:
 
     def commit(self, reply: Reply, now: float) -> bool:
         """Count one delivered reply, opening or extending the next window."""
-        if reply.committed or not self.valid(reply, now):
+        if reply.committed:
             return False
         chat = reply.chat
-        if reply.kind in {"auto", "external_auto"}:
+        if reply.kind in {"force", "external"} and reply.chain != chat.chain:
+            # Two genuine requests arrived before the first answer opened a window.
+            if reply.chain != chat.parent_chain or not chat.active(
+                now, self.settings.max_rounds
+            ):
+                return False
+            reply.kind, reply.chain = "continuation", chat.chain
+        if not self.valid(reply, now):
+            return False
+        if reply.kind in {"auto", "continuation"}:
             chat.rounds += 1
             self.release(reply)
         else:
+            chat.parent_chain = chat.chain
             chat.chain = next(self.tokens)
             chat.started_at = now
             chat.rounds = 1
@@ -125,12 +146,14 @@ class Store:
         chat.judging = None
         chat.last_judge = now
         chat.since_judge = 0
+        chat.last_reason = reply.reason
         chat.last_bot = reply.text[:MESSAGE_CHARS]
         chat.expires_at = (
             now + self.settings.window_seconds
             if chat.rounds < self.settings.max_rounds
             else 0
         )
+        chat.capped_until = 0 if chat.expires_at else now + self.settings.window_seconds
         reply.committed = True
         return True
 

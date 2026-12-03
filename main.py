@@ -6,13 +6,14 @@ import asyncio
 import time
 from dataclasses import dataclass
 
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, ResultContentType, filter
 from astrbot.api.star import Context, Star
+from astrbot.core.platform.astr_message_event import streaming_response_event
 
 from .config import Settings, normalize
 from .judge import Judge
 from .state import MESSAGE_CHARS, Chat, Reply, Store
-from .triggers import TriggerTracker
+from .triggers import EXCLUDED_REQUEST, watch_excluded
 
 EXTRA = "_listening"
 FIRST = 1_000_000
@@ -25,12 +26,11 @@ def group_key(event) -> str:
     return f"{event.get_platform_id()}:{event.get_group_id()}"
 
 
-def chain_text(message) -> str:
-    """Extract a bounded textual outline without retaining media payloads."""
+def original_text(event):
     return "".join(
-        str(getattr(part, "text", ""))[:MESSAGE_CHARS]
-        for part in getattr(message, "chain", ())
-    )[:MESSAGE_CHARS]
+        str(getattr(part, "text", ""))
+        for part in getattr(event.message_obj, "message", ())
+    ).strip()
 
 
 def has_content(message) -> bool:
@@ -45,16 +45,15 @@ def has_content(message) -> bool:
 @dataclass(slots=True)
 class Observation:
     chat: Chat
-    triggers: TriggerTracker
+    watching: bool = False
     explicit: bool = False
     initial_chain: int = 0
     initially_active: bool = False
     reply: Reply | None = None
-    permit: bool = False
+    own_request: object | None = None
     handled: bool = False
     block: bool = False
     ignore: bool = False
-    stream_depth: int = 0
 
 
 class EnabledGroups(filter.CustomFilter):
@@ -64,8 +63,21 @@ class EnabledGroups(filter.CustomFilter):
         plugin = _active
         if plugin is None or not plugin.eligible(event):
             return False
-        plugin.observe(event)
-        return True
+        watch_excluded(event, plugin.context, plugin.settings.trigger_plugin_blacklist)
+        chat = plugin.store.chats.get(group_key(event))
+        if chat is not None and chat.active(plugin.clock(), plugin.settings.max_rounds):
+            plugin.observe(event)
+            return True
+        # Other plugins and the host can wake independently. Their LLM request
+        # hook will establish an observation if a real conversation begins.
+        if not plugin.settings.force_wake_enabled or not plugin.settings.wake_words:
+            return False
+        if plugin.settings.forced(
+            normalize(original_text(event) or event.message_str or "")
+        ):
+            plugin.observe(event)
+            return True
+        return False
 
 
 class AllowedGroups(filter.CustomFilter):
@@ -108,135 +120,131 @@ class ListeningPlugin(Star):
         )
 
     def observe(self, event) -> Observation:
-        """Observe successful sends on this event without replacing global SDKs.
-
-        Args:
-            event: Incoming group event whose replies should open a window.
-
-        Returns:
-            The event-local observation, installed once.
-        """
+        """Capture the chain at arrival so a late answer cannot start it over."""
         existing = event.get_extra(EXTRA)
         if isinstance(existing, Observation):
             return existing
         chat = self.store.get(group_key(event))
         observation = Observation(
             chat,
-            TriggerTracker(
-                event, self.context, lambda: self.settings.trigger_plugin_blacklist
-            ),
             explicit=bool(event.is_at_or_wake_command),
             initial_chain=chat.chain,
             initially_active=chat.active(self.clock(), self.settings.max_rounds),
         )
         event.set_extra(EXTRA, observation)
-        set_extra = event.set_extra
+        return observation
 
-        def observed_extra(key, value):
-            if key == "activated_handlers":
-                value = observation.triggers.handlers(value)
-            return set_extra(key, value)
-
-        event.set_extra = observed_extra
-        # Also support observation installed after the waking stage.
-        handlers = event.get_extra("activated_handlers")
-        if handlers is not None:
-            event.set_extra("activated_handlers", handlers)
+    def watch_delivery(self, event, observation):
+        if observation.watching:
+            return
+        observation.watching = True
         send = event.send
 
         async def observed_send(message, *args, **kwargs):
-            blocked = observation.triggers.blocked()
+            reply = getattr(message, "_listening_delivery", None)
             result = await send(message, *args, **kwargs)
-            if not blocked and self.eligible(event) and has_content(message):
-                self.sent(observation, chain_text(message))
+            if (
+                reply is not None
+                and reply is observation.reply
+                and has_content(message)
+            ):
+                self.delivered(event, reply)
             return result
 
         event.send = observed_send
-        if hasattr(event, "send_streaming"):
-            streaming = event.send_streaming
+        streaming = event.send_streaming
 
-            async def observed_streaming(generator, *args, **kwargs):
-                blocked = observation.triggers.blocked()
-                seen = False
-                parts = []
+        async def observed_streaming(generator, *args, **kwargs):
+            reply = observation.reply
+            result = event.get_result()
+            if (
+                reply is None
+                or streaming_response_event.get() is not event
+                or getattr(result, "result_content_type", None)
+                != ResultContentType.STREAMING_RESULT
+            ):
+                return await streaming(generator, *args, **kwargs)
+            seen = complete = False
 
-                async def tracked():
-                    nonlocal seen
-                    async for message in generator:
-                        if has_content(message):
-                            seen = True
-                            if sum(map(len, parts)) < MESSAGE_CHARS:
-                                parts.append(chain_text(message))
-                        yield message
+            async def tracked():
+                nonlocal seen, complete
+                async for chunk in generator:
+                    if getattr(chunk, "type", None) not in {
+                        "reasoning",
+                        "break",
+                        "tool_call",
+                        "tool_call_result",
+                        "agent_stats",
+                        "tool_direct_result",
+                    } and has_content(chunk):
+                        seen = True
+                    yield chunk
+                complete = True
 
-                observation.stream_depth += 1
-                try:
-                    result = await streaming(tracked(), *args, **kwargs)
-                except BaseException:
-                    if observation.reply is not None:
-                        observation.reply.sent = False
-                    raise
-                finally:
-                    observation.stream_depth -= 1
-                if seen and not blocked and self.eligible(event):
-                    self.sent(observation, "".join(parts)[:MESSAGE_CHARS])
-                return result
+            sent = await streaming(tracked(), *args, **kwargs)
+            if seen and complete and reply is observation.reply:
+                self.delivered(event, reply)
+            return sent
 
-            event.send_streaming = observed_streaming
-        return observation
+        event.send_streaming = observed_streaming
 
-    def sent(self, observation: Observation, text: str) -> None:
-        """Register delivery only after the original send returns successfully."""
-        if (
-            self.closed
-            or observation.ignore
-            or observation.triggers.blocked()
-            or not self.store.current(observation.chat)
-        ):
+    @filter.on_decorating_result(priority=LAST)
+    async def tag_delivery(self, event: AstrMessageEvent):
+        """The host derives one outgoing chain per segment, even for TTS."""
+        observation = event.get_extra(EXTRA)
+        result = event.get_result()
+        if not isinstance(observation, Observation) or result is None:
             return
         reply = observation.reply
-        if reply is None:
-            reply = self.external_reply(observation)
-            if reply is None:
-                return
-            observation.reply = reply
-            reply.model_done = reply.model_ok = True
-        reply.sent = True
-        if not reply.model_done or not reply.text:
-            reply.text = (reply.text + text)[:MESSAGE_CHARS]
-        self.commit(observation)
+        if reply is None or getattr(result, "_listening_delivery", None) is reply:
+            return
+        # External runners in 4.29.4 signal final success on the result itself.
+        if event.get_extra("_third_party_runner_error") is False and (
+            result.is_llm_result()
+            or result.result_content_type == ResultContentType.STREAMING_FINISH
+        ):
+            reply.model_ok = has_content(result)
+            reply.text = result.get_plain_text()[:MESSAGE_CHARS]
+            if reply.sent and reply.model_ok and self.eligible(event):
+                self.store.commit(reply, self.clock())
+        if not result.is_llm_result():
+            return
+        if (
+            reply.kind == "auto"
+            and not reply.committed
+            and not self.store.valid(reply, self.clock())
+        ):
+            # A different answer took the final round while this model was running.
+            event.clear_result()
+            return
+        result._listening_delivery = reply
+        derive = result.derive
+
+        def derive_segment(*args, **kwargs):
+            segment = derive(*args, **kwargs)
+            segment._listening_delivery = reply
+            return segment
+
+        result.derive = derive_segment
+
+    def delivered(self, event, reply):
+        if self.eligible(event):
+            reply.sent = True
+            if reply.model_ok:
+                self.store.commit(reply, self.clock())
 
     def external_reply(self, observation: Observation) -> Reply | None:
-        """Count non-explicit external replies inside a window as continuations."""
-        kind = (
-            "external_auto"
-            if observation.initially_active and not observation.explicit
-            else "external"
-        )
-        reply = self.store.reply(observation.chat, kind, self.clock())
-        if reply is not None and kind == "external_auto":
+        reply = self.store.reply(observation.chat, "external", self.clock())
+        if reply is not None:
             reply.chain = observation.initial_chain
-        return reply
-
-    def commit(self, observation: Observation) -> None:
-        """Commit once, after both successful generation and delivery."""
-        reply = observation.reply
-        if (
-            reply is None
-            or observation.stream_depth
-            or not reply.sent
-            or not reply.model_done
-            or not reply.model_ok
-            or self.closed
-        ):
-            return
-        if self.store.commit(reply, self.clock()):
-            self.logger.debug(
-                "Listening chain %s: round %s/%s",
-                reply.chat.key,
-                reply.chat.rounds,
-                self.settings.max_rounds,
+            reply.reason = (
+                "AstrBot 明确唤醒或指令" if observation.explicit else "其他模型请求"
             )
+            if observation.initially_active:
+                reply.kind = "continuation"
+            elif not observation.explicit and observation.chat.capped(self.clock()):
+                return None
+        return reply
 
     @filter.custom_filter(EnabledGroups, priority=FIRST)
     async def listen(self, event: AstrMessageEvent):
@@ -246,10 +254,7 @@ class ListeningPlugin(Star):
         observation = self.observe(event)
         chat = observation.chat
         text = (event.message_str or "").strip()
-        original = "".join(
-            str(getattr(part, "text", ""))
-            for part in getattr(event.message_obj, "message", ())
-        ).strip()
+        original = original_text(event)
         normalized = normalize(original or text)
         text = text or original
         if event.get_extra("handlers_parsed_params", {}) and normalize(text) in {
@@ -268,11 +273,17 @@ class ListeningPlugin(Star):
             now, self.settings.max_rounds
         )
         if forced:
-            reply = self.store.reply(chat, "force", now)
+            reply = self.store.reply(
+                chat, "continuation" if observation.initially_active else "force", now
+            )
+            if reply is not None:
+                reply.chain = observation.initial_chain
         else:
             if observation.block:
                 event.should_call_llm(True)
             if not chat.available(now, self.settings.max_rounds):
+                return
+            if event.get_extra("handlers_parsed_params", {}):
                 return
             if event.is_at_or_wake_command and not observation.block:
                 return
@@ -283,8 +294,11 @@ class ListeningPlugin(Star):
         if reply is None:
             return
 
+        if forced:
+            reply.reason = "唤醒词"
+        elif not reply.reason:
+            reply.reason = "指向词"
         observation.reply = reply
-        observation.permit = True
         observation.handled = True
         event.is_at_or_wake_command = True
         event.should_call_llm(False)
@@ -299,13 +313,20 @@ class ListeningPlugin(Star):
             if (
                 conversation is None
                 or not self.eligible(event)
-                or not self.store.valid(reply, self.clock())
+                or not self.store.current(chat)
+                or (
+                    reply.kind == "auto"
+                    and not self.store.can_submit(reply, self.clock())
+                )
             ):
                 return
             # The host reloads this conversation after taking its session lock.
-            yield event.request_llm(prompt=text, conversation=conversation)
+            observation.own_request = event.request_llm(
+                prompt=text, conversation=conversation
+            )
+            yield observation.own_request
         finally:
-            observation.permit = False
+            observation.own_request = None
             self.store.release(reply)
             event.should_call_llm(True)
 
@@ -364,7 +385,10 @@ class ListeningPlugin(Star):
             return None
         if verdict.probability <= 0 or verdict.probability < s.judge_threshold:
             return None
-        return self.store.reply(chat, "auto", self.clock())
+        reply = self.store.reply(chat, "auto", self.clock())
+        if reply is not None:
+            reply.reason = "小模型同意接话"
+        return reply
 
     @filter.custom_filter(EnabledGroups, priority=LAST)
     async def enforce(self, event: AstrMessageEvent) -> None:
@@ -391,9 +415,19 @@ class ListeningPlugin(Star):
             event.stop_event()
             return
         reply = observation.reply
-        if observation.permit and reply is not None:
-            observation.permit = False
-            if self.store.valid(reply, self.clock()):
+        if (
+            observation.own_request is not None
+            and reply is not None
+            and (
+                request is observation.own_request
+                or event.get_extra("provider_request") is observation.own_request
+            )
+        ):
+            observation.own_request = None
+            if reply.kind in {"force", "continuation"} or self.store.can_submit(
+                reply, self.clock()
+            ):
+                self.watch_delivery(event, observation)
                 return
             event.stop_event()
             return
@@ -407,33 +441,35 @@ class ListeningPlugin(Star):
             event.should_call_llm(True)
             event.stop_event()
             return
-        if observation.triggers.blocked():
+        excluded = event.get_extra(EXCLUDED_REQUEST)
+        if observation.ignore or (
+            excluded is not None
+            and (excluded is request or excluded is event.get_extra("provider_request"))
+        ):
+            observation.reply = None
             return
         observation.reply = self.external_reply(observation)
+        if observation.reply is not None:
+            self.watch_delivery(event, observation)
 
     @filter.on_llm_response(priority=LAST)
     async def model_finished(self, event: AstrMessageEvent, response) -> None:
         """Stage a model result; generating text alone does not open a window."""
         if not self.eligible(event):
             return
-        observation = self.observe(event)
-        if observation.triggers.blocked():
+        observation = event.get_extra(EXTRA)
+        if not isinstance(observation, Observation) or observation.reply is None:
             return
         reply = observation.reply
-        if reply is None:
-            reply = self.external_reply(observation)
-            if reply is None:
-                return
-            observation.reply = reply
-        reply.model_done = True
         text = str(getattr(response, "completion_text", "") or "").strip()
         reply.model_ok = (
             response is not None
-            and getattr(response, "role", "") != "err"
+            and getattr(response, "role", "") == "assistant"
             and bool(text or has_content(getattr(response, "result_chain", None)))
         )
         reply.text = text[:MESSAGE_CHARS]
-        self.commit(observation)
+        if reply.sent and reply.model_ok:
+            self.store.commit(reply, self.clock())
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.custom_filter(AllowedGroups)
@@ -459,6 +495,7 @@ class ListeningPlugin(Star):
             f"用户范围：{modes[self.settings.user_access.mode]}\n"
             f"禁止开窗的插件：{blocked}\n"
             f"轮次：{chat.rounds}/{self.settings.max_rounds}（含首次回复）\n"
+            f"最近一次计入轮次的原因：{chat.last_reason or '暂无'}\n"
             f"监听：{state}，"
             f"剩余 {max(0, int(chat.expires_at - now))} 秒\n"
             f"当前检测：累计 {stage.messages} 条且间隔 {stage.seconds:g} 秒\n"

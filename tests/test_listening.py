@@ -28,7 +28,7 @@ package = importlib.util.module_from_spec(package_spec)
 sys.modules["astrbot_plugin_listening"] = package
 package_spec.loader.exec_module(package)
 
-from astrbot.api.event import AstrMessageEvent  # noqa: E402
+from astrbot.api.event import AstrMessageEvent, ResultContentType  # noqa: E402
 from astrbot.api.message_components import Plain  # noqa: E402
 from astrbot.api.platform import (  # noqa: E402
     AstrBotMessage,
@@ -43,6 +43,9 @@ from astrbot.api.provider import (  # noqa: E402
     ProviderRequest,
 )
 from astrbot.core.pipeline.context_utils import call_handler  # noqa: E402
+from astrbot.core.platform.astr_message_event import (  # noqa: E402
+    streaming_response_event,
+)
 from astrbot.core.provider.decision import DecisionService  # noqa: E402
 from astrbot.core.star.star import StarMetadata  # noqa: E402
 from astrbot_plugin_listening.config import (  # noqa: E402
@@ -119,6 +122,16 @@ class Context:
 
 def response(text="回答", role="assistant"):
     return SimpleNamespace(completion_text=text, role=role, result_chain=None)
+
+
+async def deliver_model(plugin, event, text="回答"):
+    result = event.plain_result(text).set_result_content_type(
+        ResultContentType.LLM_RESULT
+    )
+    event.set_result(result)
+    await plugin.tag_delivery(event)
+    await event.send(result.derive(result.chain))
+    event.clear_result()
 
 
 class SettingsTests(unittest.TestCase):
@@ -291,7 +304,7 @@ class ListeningTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.observe(event)
         await self.plugin.guard_request(event, SimpleNamespace())
         await self.plugin.model_finished(event, response())
-        await event.send(event.plain_result("回答"))
+        await deliver_model(self.plugin, event)
         return event
 
     async def own_reply(self, event, *, fail=False):
@@ -304,7 +317,7 @@ class ListeningTests(unittest.IsolatedAsyncioTestCase):
             await self.plugin.model_finished(event, response())
             event.fail_send = fail
             try:
-                await event.send(event.plain_result("回答"))
+                await deliver_model(self.plugin, event)
             except OSError:
                 if not fail:
                     raise
@@ -358,13 +371,104 @@ class ListeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.own_reply(Event("你继续")), [])
         self.assertEqual(len(await self.own_reply(Event("小鲸鱼"))), 1)
 
-    async def test_any_successful_plugin_send_opens_window(self):
+    async def test_plain_plugin_send_never_opens_window(self):
         event = Event("普通插件触发")
         self.plugin.observe(event)
         await event.send(event.plain_result("其他插件主动回复"))
         chat = self.plugin.store.get(group_key(event))
-        self.assertTrue(chat.active(self.clock[0], 3))
+        self.assertFalse(chat.active(self.clock[0], 3))
+        self.assertEqual(chat.rounds, 0)
+
+    async def test_mixed_explicit_wakes_share_the_three_round_budget(self):
+        await self.own_reply(Event("小鲸鱼"))
+        event = await self.external_reply(Event("还有吗", explicit=True))
+        chat = event.get_extra(EXTRA).chat
+        chain = chat.chain
+        self.assertEqual(chat.rounds, 2)
+        await self.own_reply(Event("小鲸鱼继续"))
+        self.assertEqual((chat.rounds, chat.chain, chat.expires_at), (3, chain, 0))
+        self.assertEqual(await self.own_reply(Event("你继续")), [])
+        await self.external_reply(Event("独立插件模型请求"))
+        self.assertEqual((chat.rounds, chat.chain), (3, chain))
+        await self.own_reply(Event("小鲸鱼"))
         self.assertEqual(chat.rounds, 1)
+        self.assertNotEqual(chat.chain, chain)
+
+    async def test_burst_at_last_round_only_submits_one_auto_request(self):
+        await self.own_reply(Event("小鲸鱼"))
+        await self.own_reply(Event("你继续"))
+        events = [Event("你继续", user=str(i)) for i in range(20)]
+        requests = await asyncio.gather(*(self.own_reply(event) for event in events))
+        self.assertEqual(sum(map(len, requests)), 1)
+        self.assertEqual(self.plugin.store.chats["bot1:g1"].expires_at, 0)
+
+    async def test_concurrent_initial_wakes_merge_and_late_roots_cannot_reset(self):
+        events = [Event("小鲸鱼") for _ in range(4)]
+        gens = [self.plugin.listen(event) for event in events]
+        requests = await asyncio.gather(*(anext(gen) for gen in gens))
+        for event, request, gen in reversed(
+            list(zip(events, requests, gens, strict=True))
+        ):
+            await self.plugin.guard_request(event, request)
+            await self.plugin.model_finished(event, response())
+            await deliver_model(self.plugin, event)
+            await gen.aclose()
+        chat = self.plugin.store.chats["bot1:g1"]
+        self.assertEqual((chat.rounds, chat.expires_at), (3, 0))
+
+    async def test_function_result_cannot_stand_in_for_unsent_model_answer(self):
+        event = Event(explicit=True)
+        await self.plugin.guard_request(event, ProviderRequest())
+        await self.plugin.model_finished(event, response())
+        general = event.plain_result("签到成功")
+        event.set_result(general)
+        await self.plugin.tag_delivery(event)
+        await event.send(general)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+        await deliver_model(self.plugin, event)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
+
+    async def test_late_automatic_output_loses_last_round_to_explicit_wake(self):
+        await self.external_reply()
+        await self.own_reply(Event("你继续"))
+        event = Event("你继续")
+        generator = self.plugin.listen(event)
+        request = await anext(generator)
+        await self.plugin.guard_request(event, request)
+        await self.external_reply(Event("明确唤醒", explicit=True))
+        await self.plugin.model_finished(event, response())
+        result = event.plain_result("迟到的接话").set_result_content_type(
+            ResultContentType.LLM_RESULT
+        )
+        event.set_result(result)
+        await self.plugin.tag_delivery(event)
+        self.assertIsNone(event.get_result())
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 3)
+        await generator.aclose()
+
+    async def test_error_model_and_successful_function_message_cannot_open(self):
+        event = Event(explicit=True)
+        await self.plugin.guard_request(event, ProviderRequest())
+        await self.plugin.model_finished(event, response("模型出错", role="err"))
+        await deliver_model(self.plugin, event)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
+
+    async def test_idle_filter_does_not_wake_or_allocate_for_chatter(self):
+        event = Event("今天下雨")
+        self.assertFalse(EnabledGroups().filter(event, {}))
+        self.assertFalse(self.plugin.store.chats)
+
+    async def test_recognized_command_does_not_trigger_judge_or_pointer(self):
+        self.plugin = self.make_plugin(
+            judge_provider_id="judge", block_other_wakes=True
+        )
+        self.plugin.judge.evaluate = AsyncMock(return_value=Verdict(1))
+        await self.external_reply()
+        for text in ("我的签到", "功能指令"):
+            event = Event(text, explicit=True)
+            event.set_extra("handlers_parsed_params", {"utility.command": {}})
+            self.assertEqual(await self.own_reply(event), [])
+        self.plugin.judge.evaluate.assert_not_awaited()
 
     async def test_external_automatic_reply_inside_window_counts_continuation(self):
         first = await self.external_reply()
@@ -411,7 +515,16 @@ class ListeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(observation.chat.rounds, 0)
             yield event.plain_result("第二段")
 
-        await event.send_streaming(chunks())
+        event.set_result(
+            event.make_result().set_result_content_type(
+                ResultContentType.STREAMING_RESULT
+            )
+        )
+        token = streaming_response_event.set(event)
+        try:
+            await event.send_streaming(chunks())
+        finally:
+            streaming_response_event.reset(token)
         self.assertEqual(observation.chat.rounds, 1)
 
     async def test_block_switch_guards_downstream_standard_requests(self):
@@ -732,6 +845,7 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
     async def dispatch(self, callbacks, event=None):
         event = event or Event("功能指令", explicit=True)
         self.plugin.observe(event)
+        EnabledGroups().filter(event, {})
         originals = [
             SimpleNamespace(handler=callback, handler_module_path=metadata.module_path)
             for metadata, callback in callbacks
@@ -743,7 +857,7 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
                     await self.plugin.guard_request(event, output)
                     self.assertFalse(event.is_stopped())
                     await self.plugin.model_finished(event, response())
-                    event.set_result(event.plain_result("模型回答"))
+                    await deliver_model(self.plugin, event, "模型回答")
                 if event.get_result() is not None:
                     await event.send(event.get_result())
                     event.clear_result()
@@ -827,7 +941,7 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
                     yield event.plain_result("功能结果")
 
                 async def allowed(event):
-                    yield event.plain_result("正常对话")
+                    yield event.request_llm(prompt="正常对话")
 
                 callbacks = [(self.utility, blocked), (self.allowed, allowed)]
                 if not blocked_first:
@@ -836,7 +950,7 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(event.delivered), 2)
                 chat = event.get_extra(EXTRA).chat
                 self.assertEqual(chat.rounds, 1)
-                self.assertEqual(chat.last_bot, "正常对话")
+                self.assertEqual(chat.last_bot, "回答")
 
     async def test_silent_blacklisted_listener_does_not_block_default_model(self):
         async def silent(event):
@@ -845,12 +959,12 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
         event = await self.dispatch([(self.utility, silent)])
         await self.plugin.guard_request(event, ProviderRequest(prompt="正常请求"))
         await self.plugin.model_finished(event, response())
-        await event.send(event.plain_result("正常回答"))
+        await deliver_model(self.plugin, event, "正常回答")
         self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
 
     async def test_all_documented_plugin_names_are_exact_matches(self):
         async def yielded(event):
-            yield event.plain_result("功能结果")
+            yield ProviderRequest(prompt="功能请求")
 
         for alias in (
             "UTILITY",
@@ -905,7 +1019,7 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        self.assertFalse(event.get_extra(EXTRA).triggers.blocked())
+        self.assertIsNone(event.get_extra(EXTRA).reply)
         other = await self.external_reply()
         self.assertEqual(other.get_extra(EXTRA).chat.rounds, 1)
 
@@ -929,7 +1043,7 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
 
         event = await self.dispatch([(self.utility, yielded)])
         self.assertIs(event.get_extra("activated_handlers")[0].handler, yielded)
-        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
 
     async def test_hook_direct_send_uses_actual_plugin_module(self):
         namespace = {"__name__": "fixture.utility.hooks"}
@@ -944,7 +1058,7 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(event.delivered), 1)
         self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
 
-    async def test_allowed_hook_reply_is_not_misattributed_to_blocked_handler(self):
+    async def test_plain_hook_reply_is_not_a_model_answer(self):
         namespace = {"__name__": "fixture.chat.hooks"}
         exec(
             "async def hook(event):\n"
@@ -956,7 +1070,7 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
             await namespace["hook"](event)
 
         event = await self.dispatch([(self.utility, blocked)])
-        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
+        self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
 
 
 class JudgeTests(unittest.IsolatedAsyncioTestCase):
