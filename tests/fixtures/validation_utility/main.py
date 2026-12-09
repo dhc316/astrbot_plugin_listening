@@ -6,6 +6,11 @@ from astrbot.api.star import Star
 
 
 class Utility(Star):
+    @filter.regex(r".*proactive", priority=1_000_001)
+    async def proactive(self, event: AstrMessageEvent):
+        event.should_call_llm(True)
+        yield event.request_llm(prompt="功能插件主动模型请求")
+
     @filter.command("utility_yield")
     async def yielded(self, event: AstrMessageEvent):
         yield event.plain_result("功能结果：yield")

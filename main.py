@@ -14,9 +14,10 @@ from astrbot.core.platform.astr_message_event import streaming_response_event
 from .config import Settings, normalize
 from .judge import Judge
 from .state import MESSAGE_CHARS, Chat, Reply, Store
-from .triggers import EXCLUDED_REQUEST, watch_excluded
+from .triggers import EXCLUDED_REQUEST, PLUGIN_REQUEST, watch_requests
 
 EXTRA = "_listening"
+NATIVE_WAKE = "_listening_native_wake"
 FIRST = 1_000_000
 LAST = -1_000_000
 _active = None
@@ -67,7 +68,14 @@ class EnabledGroups(filter.CustomFilter):
         plugin = _active
         if plugin is None or not plugin.eligible(event):
             return False
-        watch_excluded(event, plugin.context, plugin.settings.trigger_plugin_blacklist)
+        if event.get_extra(NATIVE_WAKE) is None:
+            event.set_extra(NATIVE_WAKE, bool(event.is_at_or_wake_command))
+        watch_requests(
+            event,
+            plugin.context,
+            plugin.settings.trigger_plugin_blacklist,
+            lambda: plugin.blocks_plugins(event),
+        )
         chat = plugin.store.chats.get(group_key(event))
         if chat is not None and chat.active(plugin.clock(), plugin.settings.max_rounds):
             plugin.observe(event)
@@ -131,7 +139,7 @@ class ListeningPlugin(Star):
         chat = self.store.get(group_key(event))
         observation = Observation(
             chat,
-            explicit=bool(event.is_at_or_wake_command),
+            explicit=bool(event.get_extra(NATIVE_WAKE, event.is_at_or_wake_command)),
             initial_chain=chat.chain,
             initially_active=chat.active(self.clock(), self.settings.max_rounds),
         )
@@ -257,16 +265,26 @@ class ListeningPlugin(Star):
             if reply.model_ok:
                 self.store.commit(reply, self.clock())
 
-    def external_reply(self, observation: Observation) -> Reply | None:
-        reply = self.store.reply(observation.chat, "external", self.clock())
+    def blocks_plugins(self, event) -> bool:
+        if not self.eligible(event) or not self.settings.block_other_wakes:
+            return False
+        observation = event.get_extra(EXTRA)
+        chat = self.store.chats.get(group_key(event))
+        return bool(
+            (isinstance(observation, Observation) and observation.block)
+            or (
+                chat is not None and chat.active(self.clock(), self.settings.max_rounds)
+            )
+        )
+
+    def external_reply(self, observation: Observation, native=False) -> Reply | None:
+        reply = self.store.reply(
+            observation.chat, "native" if native else "external", self.clock()
+        )
         if reply is not None:
             reply.chain = observation.initial_chain
-            reply.reason = (
-                "AstrBot 明确唤醒或指令" if observation.explicit else "其他模型请求"
-            )
-            if observation.initially_active:
-                reply.kind = "continuation"
-            elif not observation.explicit and observation.chat.capped(self.clock()):
+            reply.reason = "AstrBot 原版强唤醒" if native else "其他插件模型回复"
+            if not native and observation.chat.capped(self.clock()):
                 return None
         return reply
 
@@ -296,6 +314,8 @@ class ListeningPlugin(Star):
         observation.block = self.settings.block_other_wakes and chat.active(
             now, self.settings.max_rounds
         )
+        if observation.explicit:
+            return
         if forced:
             reply = self.store.reply(
                 chat, "continuation" if observation.initially_active else "force", now
@@ -420,8 +440,15 @@ class ListeningPlugin(Star):
         if not self.eligible(event):
             return
         observation = event.get_extra(EXTRA)
+        if (
+            isinstance(observation, Observation)
+            and observation.explicit
+            and self.blocks_plugins(event)
+        ):
+            event.should_call_llm(False)
+            return
         if isinstance(observation, Observation) and (
-            observation.block or observation.handled
+            observation.handled or (observation.block and not observation.explicit)
         ):
             event.should_call_llm(True)
 
@@ -455,13 +482,11 @@ class ListeningPlugin(Star):
                 return
             event.stop_event()
             return
-        if observation.handled or (
-            self.settings.block_other_wakes
-            and (
-                observation.block
-                or observation.chat.active(self.clock(), self.settings.max_rounds)
-            )
-        ):
+        source = event.get_extra(PLUGIN_REQUEST)
+        plugin_request = source is not None and (
+            source is request or source is event.get_extra("provider_request")
+        )
+        if self.blocks_plugins(event) and (plugin_request or not observation.explicit):
             event.should_call_llm(True)
             event.stop_event()
             return
@@ -472,7 +497,9 @@ class ListeningPlugin(Star):
         ):
             observation.reply = None
             return
-        observation.reply = self.external_reply(observation)
+        observation.reply = self.external_reply(
+            observation, native=observation.explicit
+        )
         if observation.reply is not None:
             self.watch_delivery(event, observation)
 
@@ -518,13 +545,13 @@ class ListeningPlugin(Star):
             f"群聊范围：{modes[self.settings.group_access.mode]}；"
             f"用户范围：{modes[self.settings.user_access.mode]}\n"
             f"禁止开窗的插件：{blocked}\n"
-            f"轮次：{chat.rounds}/{self.settings.max_rounds}（含首次回复）\n"
-            f"最近一次计入轮次的原因：{chat.last_reason or '暂无'}\n"
+            f"本插件回复次数：{chat.rounds}/{self.settings.max_rounds}\n"
+            f"最近一次窗口更新：{chat.last_reason or '暂无'}\n"
             f"监听：{state}，"
             f"剩余 {max(0, int(chat.expires_at - now))} 秒\n"
             f"当前检测：累计 {stage.messages} 条且间隔 {stage.seconds:g} 秒\n"
             f"强制唤醒：{self.settings.force_wake_enabled}；"
-            f"窗口内禁用其他唤醒：{self.settings.block_other_wakes}\n"
+            f"窗口内屏蔽其他插件唤醒：{self.settings.block_other_wakes}\n"
             f"判断后端：{self.settings.judge_backend}；"
             f"模型：{self.settings.judge_provider_id or '未设置'}\n"
             f"统计：{self.stats}"

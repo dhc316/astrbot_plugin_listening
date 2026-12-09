@@ -1,4 +1,4 @@
-"""Mark only model requests yielded by an excluded plugin on this event."""
+"""Attribute model requests and skip blocked plugin requests on this event."""
 
 from contextlib import aclosing
 from copy import copy
@@ -10,30 +10,38 @@ from astrbot.api.provider import ProviderRequest
 from .config import normalize
 
 EXCLUDED_REQUEST = "_listening_excluded_request"
+PLUGIN_REQUEST = "_listening_plugin_request"
 
 
-def mark_requests(handler):
+def mark_requests(handler, excluded, blocked):
     @wraps(handler)
     async def wrapped(event, *args, **kwargs):
-        def mark(output):
+        def admitted(output):
             if isinstance(output, ProviderRequest):
-                event.set_extra(EXCLUDED_REQUEST, output)
-            return output
+                if blocked():
+                    return False
+                event.set_extra(PLUGIN_REQUEST, output)
+                if excluded:
+                    event.set_extra(EXCLUDED_REQUEST, output)
+            return True
 
         result = handler(event, *args, **kwargs)
         if isasyncgen(result):
             async with aclosing(result):
                 async for output in result:
-                    yield mark(output)
+                    if admitted(output):
+                        yield output
         else:
-            yield mark(await result)
+            output = await result
+            if admitted(output):
+                yield output
 
     return wrapped
 
 
-def watch_excluded(event, context, blacklist):
+def watch_requests(event, context, blacklist, blocked):
     """The host sets activated_handlers after evaluating event filters."""
-    if not blacklist or event.get_extra("_listening_watches_requests"):
+    if event.get_extra("_listening_watches_requests"):
         return
     event.set_extra("_listening_watches_requests", True)
     original = event.set_extra
@@ -57,10 +65,13 @@ def watch_excluded(event, context, blacklist):
             }
             value = list(value)
             for index, handler in enumerate(value):
-                if handler.handler_module_path in excluded:
-                    local = copy(handler)
-                    local.handler = mark_requests(handler.handler)
-                    value[index] = local
+                if handler.handler_module_path == f"{__package__}.main":
+                    continue
+                local = copy(handler)
+                local.handler = mark_requests(
+                    handler.handler, handler.handler_module_path in excluded, blocked
+                )
+                value[index] = local
         return original(key, value)
 
     event.set_extra = set_extra

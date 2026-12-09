@@ -221,9 +221,31 @@ async def main():
         )
         before = len(chat.calls)
         await process("普通讨论", mention=True)
-        assert len(chat.calls) == before
+        assert len(chat.calls) == before + 1 and state.rounds == 0
+        await process("/原版前缀唤醒")
+        assert len(chat.calls) == before + 2 and state.rounds == 0
         await process("你继续")
-        assert len(chat.calls) == before + 1
+        assert len(chat.calls) == before + 3 and state.rounds == 1
+
+        for blocking in (False, True):
+            plugin.settings = replace(plugin.settings, block_other_wakes=blocking)
+            await process("普通讨论", mention=True)
+            assert state.rounds == 0
+            before = len(chat.calls)
+            other = await process("普通proactive")
+            assert len(chat.calls) == before + int(not blocking)
+            assert bool(other.delivered) is (not blocking)
+            assert state.rounds == 0
+            before = len(chat.calls)
+            own = await process("你继续proactive")
+            assert own.delivered and state.rounds == 1
+            assert len(chat.calls) == before + (1 if blocking else 2)
+            before = len(chat.calls)
+            native = await process("普通proactive", mention=True)
+            assert native.delivered and len(chat.calls) == before + 1
+            assert state.rounds == 0 and state.expires_at > 0
+        # Leave an active window for access-rule tests.
+        await process("你继续")
 
         config_module = importlib.import_module(
             type(plugin).__module__.rsplit(".", 1)[0] + ".config"
@@ -252,7 +274,7 @@ async def main():
         # Access denial only affects this plugin, including its wake-block switch.
         external = await process("普通讨论", "u1", mention=True)
         assert len(chat.calls) == before + 2 and external.delivered
-        assert state.rounds == 3
+        assert state.rounds == 2
         plugin.settings = replace(plugin.settings, group_access=rule("whitelist"))
         denied = await process("小鲸鱼", "u1")
         assert len(chat.calls) == before + 2 and not denied.delivered
@@ -305,9 +327,11 @@ async def main():
         normal = await process("listener_only", mention=True)
         state = plugin.store.get(module.group_key(first))
         assert normal.delivered and len(chat.calls) == before + 1
-        assert state.rounds == 1
+        assert state.rounds == 0
         await process("小鲸鱼")
-        assert state.rounds == 2 and len(chat.calls) == before + 2
+        assert state.rounds == 1 and len(chat.calls) == before + 2
+        await process("你继续")
+        assert state.rounds == 2
         assert all(handler.handler is original for handler, original in registered)
 
         chain = state.chain
@@ -330,34 +354,45 @@ async def main():
         assert chat.streams == 1 and stream_event.delivered
         assert state.rounds == 1 and state.last_bot == "这是流式回复"
 
-        # Separate per-user SDK sessions can generate concurrently in the same group.
-        await process("你继续")
-        assert state.rounds == 2
-        started, release = asyncio.Event(), asyncio.Event()
+        # Independent member sessions exercise both final-slot and native-reset races.
         original_stream = chat.text_chat_stream
+        for native_winner in (False, True):
+            plugin.store.reset(module.group_key(first))
+            state = plugin.store.get(module.group_key(first))
+            await process("小鲸鱼")
+            await process("你继续")
+            assert state.rounds == 2
+            started, release = asyncio.Event(), asyncio.Event()
 
-        async def slow_stream(*args, **kwargs):
-            started.set()
-            await release.wait()
-            async for chunk in original_stream(*args, **kwargs):
-                yield chunk
+            async def slow_stream(*args, signal=started, gate=release, **kwargs):
+                signal.set()
+                await gate.wait()
+                async for chunk in original_stream(*args, **kwargs):
+                    yield chunk
 
-        chat.text_chat_stream = slow_stream
-        late = Event("你继续", user="u2", session="group1:u2")
-        late.set_extra("enable_streaming", True)
-        async with asyncio.timeout(12):
-            task = asyncio.create_task(scheduler.execute(late))
-            try:
-                await started.wait()
-                winner = Event("小鲸鱼", user="u3", session="group1:u3")
-                await scheduler.execute(winner)
-                assert winner.delivered and state.rounds == 3
-            finally:
-                release.set()
-                await task
-                chat.text_chat_stream = original_stream
-        assert late.delivered == [], "stale automatic stream delivered after cap"
-        assert state.rounds == 3 and state.expires_at == 0
+            chat.text_chat_stream = slow_stream
+            late = Event("你继续", user="u2", session="group1:u2")
+            late.set_extra("enable_streaming", True)
+            async with asyncio.timeout(12):
+                task = asyncio.create_task(scheduler.execute(late))
+                try:
+                    await started.wait()
+                    winner = Event(
+                        "原版强唤醒" if native_winner else "小鲸鱼",
+                        user="u3",
+                        mention=native_winner,
+                        session="group1:u3",
+                    )
+                    await scheduler.execute(winner)
+                    assert winner.delivered
+                    assert state.rounds == (0 if native_winner else 3)
+                finally:
+                    release.set()
+                    await task
+                    chat.text_chat_stream = original_stream
+            assert late.delivered == [], "stale automatic stream was sent"
+            assert state.rounds == (0 if native_winner else 3)
+            assert bool(state.expires_at) is native_winner
 
         cid = await core.conversation_manager.get_curr_conversation_id(
             first.unified_msg_origin
@@ -378,12 +413,16 @@ async def main():
             "successful_streamed_model_replies": sum(
                 bool(event.delivered) for event in (stream_event, late)
             ),
-            "stale_stream_suppressed_after_cap": not late.delivered,
+            "stale_automatic_streams_suppressed": 2,
             "name_wake_after_limit": True,
             "cross_user_group_window": True,
             "jev_http_contract": True,
             "ordinary_llm_adapter": True,
-            "block_external_wake": True,
+            "native_wakes_reopen_at_zero": True,
+            "native_prefix_preserved": True,
+            "other_plugin_switch_both_states": True,
+            "native_restart_discards_old_stream": True,
+            "high_priority_proactive_deduplicated": True,
             "own_wake_while_blocked": True,
             "group_and_user_whitelist": True,
             "blacklist_priority": True,

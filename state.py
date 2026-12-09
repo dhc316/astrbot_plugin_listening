@@ -121,7 +121,7 @@ class Store:
             reply.chat.pending = None
 
     def commit(self, reply: Reply, now: float) -> bool:
-        """Count one delivered reply, opening or extending the next window."""
+        """Update a delivered answer, counting only this plugin's replies."""
         if reply.committed:
             return False
         chat = reply.chat
@@ -131,17 +131,23 @@ class Store:
                 now, self.settings.max_rounds
             ):
                 return False
-            reply.kind, reply.chain = "continuation", chat.chain
+            if reply.kind == "force":
+                reply.kind = "continuation"
+            reply.chain = chat.chain
         if not self.valid(reply, now):
+            return False
+        if reply.kind == "external" and chat.capped(now):
             return False
         if reply.kind in {"auto", "continuation"}:
             chat.rounds += 1
             self.release(reply)
+        elif reply.kind == "external" and chat.active(now, self.settings.max_rounds):
+            pass
         else:
             chat.parent_chain = chat.chain
             chat.chain = next(self.tokens)
             chat.started_at = now
-            chat.rounds = 1
+            chat.rounds = 1 if reply.kind == "force" else 0
             chat.pending = None
         chat.judging = None
         chat.last_judge = now
