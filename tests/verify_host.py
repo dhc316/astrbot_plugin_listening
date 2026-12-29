@@ -27,6 +27,7 @@ for name in (
     "state.py",
     "judge.py",
     "triggers.py",
+    "silence.py",
     "metadata.yaml",
     "_conf_schema.json",
     "requirements.txt",
@@ -45,7 +46,7 @@ config_dir.mkdir()
 
 import httpx  # noqa: E402
 from astrbot.api.event import AstrMessageEvent  # noqa: E402
-from astrbot.api.message_components import At, Plain  # noqa: E402
+from astrbot.api.message_components import At, Plain, Reply  # noqa: E402
 from astrbot.api.platform import (  # noqa: E402
     AstrBotMessage,
     MessageMember,
@@ -100,6 +101,7 @@ class ChatProvider(Provider):
         self.calls = []
         self.streams = 0
         self.judging = judging
+        self.answer = "这是验证回复。"
 
     def meta(self):
         return ProviderMeta(
@@ -120,14 +122,15 @@ class ChatProvider(Provider):
 
     async def text_chat(self, prompt=None, **kwargs):
         self.calls.append({"prompt": prompt, **kwargs})
-        text = '{"reply":true,"confidence":0.91}' if self.judging else "这是验证回复。"
+        text = '{"reply":true,"confidence":0.91}' if self.judging else self.answer
         return LLMResponse(role="assistant", completion_text=text)
 
     async def text_chat_stream(self, prompt=None, **kwargs):
         self.streams += 1
-        for word in ("这是", "流式回复"):
+        words = ("NO", "NE") if self.answer == "NONE" else ("这是", "流式回复")
+        for word in words:
             yield LLMResponse(role="assistant", completion_text=word, is_chunk=True)
-        yield LLMResponse(role="assistant", completion_text="这是流式回复")
+        yield LLMResponse(role="assistant", completion_text="".join(words))
 
 
 async def main():
@@ -402,7 +405,55 @@ async def main():
         )
         history = json.loads(conversation.history)
         assert len(history) >= 2
+        assert "群聊参考：" not in str(history)
+        assert "只输出大写 NONE" not in str(history)
+        chat.answer = "NONE"
+        before = len(chat.calls)
+        snapshot = (state.chain, state.rounds, state.expires_at, state.last_bot)
+        silent = await process("小鲸鱼只是个昵称")
+        assert not silent.delivered, "marker leaked to the group"
+        assert len(chat.calls) == before + 1
+        contexts = chat.calls[-1]["contexts"]
+        assert "只输出大写 NONE" in str(contexts[0])
+        assert "群聊参考：" in str(contexts)
+        assert "本条消息中出现的你的昵称" in str(contexts)
+        silent_stream = Event("你们俩先走")
+        silent_stream.set_extra("enable_streaming", True)
+        await scheduler.execute(silent_stream)
+        assert not silent_stream.delivered and chat.streams == 4
+        assert plugin.stats["silent"] == 2
+        assert snapshot == (state.chain, state.rounds, state.expires_at, state.last_bot)
+        assert state.pending is None
+        saved = await core.conversation_manager.get_conversation(
+            first.unified_msg_origin, cid
+        )
+        assert json.loads(saved.history) == history, (
+            "silent marker persisted in history"
+        )
+        literal = await process("输出原文", mention=True)
+        assert literal.delivered and "NONE" in literal.delivered[0].get_plain_text()
+        assert plugin.stats["silent"] == 2
+        assert "只输出大写 NONE" not in str(chat.calls[-1]["contexts"])
+        chat.answer = "NONE 是一个标记"
+        visible = await process("你解释一下")
+        assert visible.delivered and state.rounds == 1
+        assert "NONE 是一个标记" in visible.delivered[0].get_plain_text()
+        for sender in ("u2", "bot1"):
+            quoted = Event("同意")
+            quoted.message_obj.message.insert(
+                0, Reply(id="quoted", sender_id=sender, text="小鲸鱼，你呢")
+            )
+            before = len(chat.calls)
+            await scheduler.execute(quoted)
+            native = sender == "bot1"
+            assert len(chat.calls) == before + int(native)
+            assert bool(quoted.delivered) == native
+            assert state.rounds == (0 if native else 1)
         result = {
+            "quoted_keywords_ignored_native_quote_preserved": True,
+            "silent_marker_no_send_or_history": True,
+            "silent_stream_split_marker": True,
+            "native_literal_none_preserved": True,
             "host_version": "4.29.4",
             "loaded_plugin": metadata.name,
             "version": metadata.version,

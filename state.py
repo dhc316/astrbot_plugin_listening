@@ -62,6 +62,8 @@ class Reply:
     reason: str = ""
     committed: bool = False
     text: str = ""
+    allow_silence: bool = False
+    silent: bool = False
 
 
 class Store:
@@ -122,7 +124,7 @@ class Store:
 
     def commit(self, reply: Reply, now: float) -> bool:
         """Update a delivered answer, counting only this plugin's replies."""
-        if reply.committed:
+        if reply.committed or reply.silent:
             return False
         chat = reply.chat
         if reply.kind in {"force", "external"} and reply.chain != chat.chain:
@@ -141,9 +143,7 @@ class Store:
         if reply.kind in {"auto", "continuation"}:
             chat.rounds += 1
             self.release(reply)
-        elif reply.kind == "external" and chat.active(now, self.settings.max_rounds):
-            pass
-        else:
+        elif reply.kind != "external" or not chat.active(now, self.settings.max_rounds):
             chat.parent_chain = chat.chain
             chat.chain = next(self.tokens)
             chat.started_at = now

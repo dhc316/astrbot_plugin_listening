@@ -29,7 +29,8 @@ sys.modules["astrbot_plugin_listening"] = package
 package_spec.loader.exec_module(package)
 
 from astrbot.api.event import AstrMessageEvent, ResultContentType  # noqa: E402
-from astrbot.api.message_components import Plain  # noqa: E402
+from astrbot.api.message_components import Image, Plain  # noqa: E402
+from astrbot.api.message_components import Reply as Quote  # noqa: E402
 from astrbot.api.platform import (  # noqa: E402
     AstrBotMessage,
     MessageMember,
@@ -139,6 +140,10 @@ async def deliver_model(plugin, event, text="回答"):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_invalid_keywords_never_become_text_triggers(self):
+        settings = Settings.load({"wake_words": [True, None, 12, {}, " 彩叶 ", "彩叶"]})
+        self.assertEqual(settings.wake_words, ("彩叶",))
+
     def test_access_modes_and_blacklist_priority(self):
         for mode, white, black, expected in (
             ("off", [], ["u1"], True),
@@ -336,6 +341,153 @@ class ListeningTests(unittest.IsolatedAsyncioTestCase):
         event = Event("小鲸鱼帮忙")
         self.assertEqual(len(await self.own_reply(event)), 1)
         self.assertEqual(self.plugin.store.get(group_key(event)).rounds, 1)
+
+    async def test_quoted_keyword_does_not_wake(self):
+        event = Event("同意")
+        event.message_obj.message.insert(
+            0, Quote(id="1", sender_id="u2", text="小鲸鱼")
+        )
+        self.assertFalse(EnabledGroups().filter(event, {}))
+        await self.start_window()
+        self.assertEqual(await self.own_reply(event), [])
+
+    async def test_silent_answer_leaves_window_untouched(self):
+        self.plugin = self.make_plugin(judge_provider_id="judge")
+        self.plugin.judge.evaluate = AsyncMock(return_value=Verdict(1))
+        for prompt in ("小鲸鱼被提到", "你到了吗", "还有两件事"):
+            with self.subTest(prompt=prompt):
+                event = Event(prompt)
+                chat = self.plugin.store.get(group_key(event))
+                before = (chat.chain, chat.rounds, chat.expires_at, chat.last_bot)
+                gen = self.plugin.listen(event)
+                try:
+                    req = await anext(gen)
+                    await self.plugin.guard_request(event, req)
+                    await self.plugin.model_finished(event, response(" \nNONE "))
+                    event.set_result(
+                        event.plain_result("NONE").set_result_content_type(
+                            ResultContentType.LLM_RESULT
+                        )
+                    )
+                    await self.plugin.tag_delivery(event)
+                    self.assertIsNone(event.get_result())
+                    self.assertIn("NONE", req.system_prompt)
+                    self.assertFalse(event.is_stopped())
+                finally:
+                    await gen.aclose()
+                self.assertIsNone(chat.pending)
+                self.assertEqual(
+                    (chat.chain, chat.rounds, chat.expires_at, chat.last_bot), before
+                )
+            if not chat.active(self.clock[0], 3):
+                await self.start_window()
+            self.clock[0] += 4
+        self.assertEqual(self.plugin.stats["silent"], 3)
+        self.assertEqual(len(await self.own_reply(Event("你觉得呢"))), 1)
+
+    async def test_marker_with_image_is_not_silent(self):
+        event = Event("小鲸鱼")
+        gen = self.plugin.listen(event)
+        try:
+            await self.plugin.guard_request(event, await anext(gen))
+            result = event.plain_result("NONE").set_result_content_type(
+                ResultContentType.LLM_RESULT
+            )
+            result.chain.append(Image.fromURL("https://example.org/test.png"))
+            answer = response("NONE")
+            answer.result_chain = result
+            await self.plugin.model_finished(event, answer)
+            event.set_result(result)
+            await self.plugin.tag_delivery(event)
+            self.assertIs(event.get_result(), result)
+            await event.send(result.derive(result.chain))
+            self.assertEqual(len(event.delivered[0].chain), 2)
+            self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
+        finally:
+            await gen.aclose()
+
+    async def test_non_marker_text_is_preserved(self):
+        for text in ("none", "NONE。", "结果为 NONE", "NONE\n还有内容", "NO"):
+            self.plugin.store.clear()
+            event = Event("小鲸鱼")
+            gen = self.plugin.listen(event)
+            try:
+                await self.plugin.guard_request(event, await anext(gen))
+                await self.plugin.model_finished(event, response(text))
+                await deliver_model(self.plugin, event, text)
+                self.assertEqual(event.delivered[0].get_plain_text(), text)
+                self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
+            finally:
+                await gen.aclose()
+
+    async def test_streamed_marker_and_prefixes(self):
+        for parts, expected in (
+            ([" N", "O", "NE", "\n"], ""),
+            (["NONE", " 是个标记"], "NONE 是个标记"),
+            (["N", "O"], "NO"),
+            (["N", " O", "NE"], "N ONE"),
+            (["正常", "回答"], "正常回答"),
+        ):
+            with self.subTest(parts=parts):
+                self.plugin.store.clear()
+                event = Event("小鲸鱼")
+                gen = self.plugin.listen(event)
+                await self.plugin.guard_request(event, await anext(gen))
+                event.set_result(
+                    event.make_result().set_result_content_type(
+                        ResultContentType.STREAMING_RESULT
+                    )
+                )
+
+                async def chunks(event, parts, expected=expected):
+                    if not expected:
+                        reason = event.plain_result("这句话不是对我说的")
+                        reason.type = "reasoning"
+                        yield reason
+                    for part in parts:
+                        yield event.plain_result(part)
+                        if part == "正常":
+                            self.assertTrue(event.delivered)
+                    await self.plugin.model_finished(event, response("".join(parts)))
+
+                token = streaming_response_event.set(event)
+                try:
+                    await event.send_streaming(chunks(event, parts))
+                finally:
+                    streaming_response_event.reset(token)
+                    await gen.aclose()
+                self.assertEqual(
+                    "".join(m.get_plain_text() for m in event.delivered), expected
+                )
+                self.assertEqual(
+                    event.get_extra(EXTRA).chat.rounds, int(bool(expected))
+                )
+
+    async def test_native_and_external_none_are_not_suppressed(self):
+        for explicit in (True, False):
+            event = Event("普通消息", explicit=explicit)
+            req = ProviderRequest(system_prompt="原提示")
+            await self.plugin.guard_request(event, req)
+            self.assertEqual(req.system_prompt, "原提示")
+            await self.plugin.model_finished(event, response("NONE"))
+            await deliver_model(self.plugin, event, "NONE")
+            self.assertEqual(event.delivered[0].get_plain_text(), "NONE")
+            self.assertTrue(event.get_extra(EXTRA).chat.active(self.clock[0], 3))
+
+    async def test_silent_option_off_preserves_literal_none(self):
+        self.plugin = self.make_plugin(allow_silent_reply=False)
+        event = Event("小鲸鱼")
+        gen = self.plugin.listen(event)
+        try:
+            req = await anext(gen)
+            await self.plugin.guard_request(event, req)
+            self.assertNotIn("NONE", req.system_prompt)
+            await self.plugin.model_finished(event, response("NONE"))
+            await deliver_model(self.plugin, event, "NONE")
+            self.assertEqual(event.get_extra(EXTRA).chat.rounds, 1)
+            self.assertEqual(event.delivered[0].get_plain_text(), "NONE")
+        finally:
+            await gen.aclose()
 
     async def test_native_prefix_takes_priority_over_plugin_keyword(self):
         self.plugin = self.make_plugin(block_other_wakes=True)
@@ -1349,7 +1501,7 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
         await event.send(event.plain_result("功能插件错误提示"))
         self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
 
-    async def test_request_wrappers_are_local_to_the_event(self):
+    async def test_no_blacklist_or_block_leaves_handlers_unwrapped(self):
         self.plugin.settings = replace(
             self.plugin.settings, trigger_plugin_blacklist=frozenset()
         )
@@ -1358,9 +1510,7 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
             yield event.plain_result("功能结果")
 
         event = await self.dispatch([(self.utility, yielded)])
-        self.assertIs(
-            event.get_extra("activated_handlers")[0].handler.__wrapped__, yielded
-        )
+        self.assertIs(event.get_extra("activated_handlers")[0].handler, yielded)
         self.assertEqual(event.get_extra(EXTRA).chat.rounds, 0)
 
     async def test_hook_direct_send_uses_actual_plugin_module(self):
@@ -1452,6 +1602,15 @@ class JudgeTests(unittest.IsolatedAsyncioTestCase):
         context.llm_generate.side_effect = asyncio.CancelledError
         with self.assertRaises(asyncio.CancelledError):
             await Judge(context, Settings(judge_provider_id="chat")).evaluate({})
+
+    async def test_llm_parser_rejects_examples_and_conflicting_verdicts(self):
+        for output in (
+            '{"example":{"reply":true,"confidence":1}}',
+            '{"reply":true,"confidence":1}\n{"reply":false,"confidence":1}',
+            '示例 {"reply":true,"confidence":1} 结论：无需回复',
+        ):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                parse(output)
 
     async def test_llm_parser_tolerates_fence_but_requires_contract(self):
         self.assertEqual(parse('```json\n{"reply":true,"confidence":0.8}\n```'), 0.8)

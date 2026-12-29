@@ -93,6 +93,12 @@
     ],
     "hint": "窗口内命中即直接请求；唤醒词自动参与此匹配。中文单字可能误触，可按群习惯删减。"
   },
+  "allow_silent_reply": {
+    "description": "允许聊天模型在误唤醒时保持安静",
+    "type": "bool",
+    "default": true,
+    "hint": "本插件触发后，主模型可结合上下文判断是否在叫它。只输出 NONE 就不发送、不开窗、不续期、不计次。原版 @ 和其他插件不受影响。"
+  },
   "listen_window_seconds": {
     "description": "模型回答发送后的监听时长（秒）",
     "type": "int",

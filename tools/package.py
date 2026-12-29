@@ -16,6 +16,7 @@ files = (
     "state.py",
     "judge.py",
     "triggers.py",
+    "silence.py",
     "metadata.yaml",
     "_conf_schema.json",
     "requirements.txt",

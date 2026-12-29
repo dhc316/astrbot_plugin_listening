@@ -8,11 +8,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from astrbot.api.event import AstrMessageEvent, ResultContentType, filter
+from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star
 from astrbot.core.platform.astr_message_event import streaming_response_event
 
 from .config import Settings, normalize
 from .judge import Judge
+from .silence import MARKER, add_silence_rule, is_marker, visible_chunks
 from .state import MESSAGE_CHARS, Chat, Reply, Store
 from .triggers import EXCLUDED_REQUEST, PLUGIN_REQUEST, watch_requests
 
@@ -32,10 +34,11 @@ def group_key(event) -> str:
 
 
 def original_text(event):
-    return "".join(
-        str(getattr(part, "text", ""))
-        for part in getattr(event.message_obj, "message", ())
-    ).strip()
+    """Only the sender's own text can match a keyword, never a quoted message."""
+    parts = getattr(event.message_obj, "message", ())
+    if not parts:
+        return (event.message_str or "").strip()
+    return "".join(part.text for part in parts if isinstance(part, Plain)).strip()
 
 
 def has_content(message) -> bool:
@@ -56,6 +59,9 @@ class Observation:
     initially_active: bool = False
     reply: Reply | None = None
     own_request: object | None = None
+    recent: tuple = ()
+    last_bot: str = ""
+    nickname: str = ""
     handled: bool = False
     block: bool = False
     ignore: bool = False
@@ -70,12 +76,16 @@ class EnabledGroups(filter.CustomFilter):
             return False
         if event.get_extra(NATIVE_WAKE) is None:
             event.set_extra(NATIVE_WAKE, bool(event.is_at_or_wake_command))
-        watch_requests(
-            event,
-            plugin.context,
-            plugin.settings.trigger_plugin_blacklist,
-            lambda: plugin.blocks_plugins(event),
-        )
+        if (
+            plugin.settings.block_other_wakes
+            or plugin.settings.trigger_plugin_blacklist
+        ):
+            watch_requests(
+                event,
+                plugin.context,
+                plugin.settings.trigger_plugin_blacklist,
+                lambda: plugin.blocks_plugins(event),
+            )
         chat = plugin.store.chats.get(group_key(event))
         if chat is not None and chat.active(plugin.clock(), plugin.settings.max_rounds):
             plugin.observe(event)
@@ -84,9 +94,7 @@ class EnabledGroups(filter.CustomFilter):
         # hook will establish an observation if a real conversation begins.
         if not plugin.settings.force_wake_enabled or not plugin.settings.wake_words:
             return False
-        if plugin.settings.forced(
-            normalize(original_text(event) or event.message_str or "")
-        ):
+        if plugin.settings.nickname(normalize(original_text(event))):
             plugin.observe(event)
             return True
         return False
@@ -109,7 +117,13 @@ class ListeningPlugin(Star):
         self.clock = time.monotonic
         self.closed = False
         self.judges: set[asyncio.Task] = set()
-        self.stats = {"forced": 0, "automatic": 0, "judged": 0, "judge_errors": 0}
+        self.stats = {
+            "forced": 0,
+            "automatic": 0,
+            "judged": 0,
+            "judge_errors": 0,
+            "silent": 0,
+        }
         _active = self
 
     def eligible(self, event) -> bool:
@@ -148,7 +162,11 @@ class ListeningPlugin(Star):
 
     def can_deliver(self, event, observation, reply):
         """Only automatic follow-ups can lose their slot while awaiting output."""
-        if reply is None or reply.kind != "auto":
+        if reply is None:
+            return True
+        if reply.silent:
+            return False
+        if reply.kind != "auto":
             return True
         return (
             reply is observation.reply
@@ -194,10 +212,25 @@ class ListeningPlugin(Star):
             ):
                 return await streaming(generator, *args, **kwargs)
             seen = complete = False
+            chunks = generator
+            if reply.allow_silence:
+                # Don't open a platform stream (some adapters send placeholders)
+                # until we know that the reply is not a silence marker.
+                visible = visible_chunks(generator, reply)
+                first = await anext(visible, None)
+                if first is None:
+                    return None
+
+                async def with_first():
+                    yield first
+                    async for chunk in visible:
+                        yield chunk
+
+                chunks = with_first()
 
             async def tracked():
                 nonlocal seen, complete
-                async for chunk in generator:
+                async for chunk in chunks:
                     if not self.can_deliver(event, observation, reply):
                         # Drain the host generator so model finalizers still run.
                         continue
@@ -233,6 +266,17 @@ class ListeningPlugin(Star):
             return
         reply = observation.reply
         if reply is None or getattr(result, "_listening_delivery", None) is reply:
+            return
+        if (
+            reply.allow_silence
+            and (
+                result.is_llm_result()
+                or result.result_content_type == ResultContentType.STREAMING_FINISH
+            )
+            and (reply.silent or is_marker(result))
+        ):
+            reply.silent = True
+            event.clear_result()
             return
         # External runners in 4.29.4 signal final success on the result itself.
         if event.get_extra("_third_party_runner_error") is False and (
@@ -297,7 +341,7 @@ class ListeningPlugin(Star):
         chat = observation.chat
         text = (event.message_str or "").strip()
         original = original_text(event)
-        normalized = normalize(original or text)
+        normalized = normalize(original)
         text = text or original
         if event.get_extra("handlers_parsed_params", {}) and normalize(text) in {
             "listen",
@@ -307,15 +351,24 @@ class ListeningPlugin(Star):
         }:
             observation.ignore = True
             return
+        # Snapshot before recording this message and before awaiting the judge.
+        if (
+            self.settings.allow_silent_reply
+            and not observation.explicit
+            and observation.initially_active
+        ):
+            observation.recent = tuple(chat.history)[-4:]
+            observation.last_bot = chat.last_bot
         if text:
             chat.record(str(event.get_sender_name()), text)
         now = self.clock()
-        forced = bool(text and self.settings.forced(normalized))
         observation.block = self.settings.block_other_wakes and chat.active(
             now, self.settings.max_rounds
         )
         if observation.explicit:
             return
+        observation.nickname = self.settings.nickname(normalized)
+        forced = bool(self.settings.force_wake_enabled and observation.nickname)
         if forced:
             reply = self.store.reply(
                 chat, "continuation" if observation.initially_active else "force", now
@@ -331,7 +384,7 @@ class ListeningPlugin(Star):
                 return
             if event.is_at_or_wake_command and not observation.block:
                 return
-            if text and self.settings.pointed(normalized):
+            if observation.nickname or self.settings.pointed(normalized):
                 reply = self.store.reply(chat, "auto", now)
             else:
                 reply = await self.consider(event, observation, text, now)
@@ -368,9 +421,12 @@ class ListeningPlugin(Star):
             observation.own_request = event.request_llm(
                 prompt=text, conversation=conversation
             )
+            reply.allow_silence = self.settings.allow_silent_reply
             yield observation.own_request
         finally:
             observation.own_request = None
+            if reply.silent:
+                self.stats["silent"] += 1
             self.store.release(reply)
             event.should_call_llm(True)
 
@@ -478,6 +534,15 @@ class ListeningPlugin(Star):
             if reply.kind in {"force", "continuation"} or self.store.can_submit(
                 reply, self.clock()
             ):
+                if reply.allow_silence:
+                    # Apply to the actual request, even if the runner rebuilt it.
+                    add_silence_rule(
+                        request,
+                        event,
+                        observation.recent,
+                        observation.last_bot,
+                        observation.nickname,
+                    )
                 self.watch_delivery(event, observation)
                 return
             event.stop_event()
@@ -513,6 +578,19 @@ class ListeningPlugin(Star):
             return
         reply = observation.reply
         text = str(getattr(response, "completion_text", "") or "").strip()
+        chain = getattr(response, "result_chain", None)
+        if (
+            reply.allow_silence
+            and getattr(response, "role", "") == "assistant"
+            and not getattr(response, "is_chunk", False)
+            and (is_marker(chain) if chain and chain.chain else text == MARKER)
+        ):
+            reply.silent = True
+            # The 4.29.4 runner skips saving empty final answers to history.
+            response.result_chain = None
+            response.completion_text = ""
+            event.set_extra("_llm_reasoning_content", "")
+            return
         reply.model_ok = (
             response is not None
             and getattr(response, "role", "") == "assistant"
@@ -554,7 +632,10 @@ class ListeningPlugin(Star):
             f"窗口内屏蔽其他插件唤醒：{self.settings.block_other_wakes}\n"
             f"判断后端：{self.settings.judge_backend}；"
             f"模型：{self.settings.judge_provider_id or '未设置'}\n"
-            f"统计：{self.stats}"
+            f"误唤醒静默：{'开启' if self.settings.allow_silent_reply else '关闭'}\n"
+            f"本次加载以来（所有群）：昵称触发 {self.stats['forced']}，"
+            f"自动触发 {self.stats['automatic']}，静默 {self.stats['silent']}，"
+            f"小模型判断 {self.stats['judged']}（失败 {self.stats['judge_errors']}）"
         )
 
     @filter.permission_type(filter.PermissionType.ADMIN)

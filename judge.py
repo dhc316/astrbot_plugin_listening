@@ -32,20 +32,16 @@ class Verdict:
 
 def parse(text: str) -> float:
     """Parse an explicit boolean and finite confidence; malformed means failure."""
-    decoder = json.JSONDecoder()
     text = text.strip()
-    data = None
-    for index, char in enumerate(text[:16000]):
-        if char != "{":
-            continue
-        try:
-            candidate, _ = decoder.raw_decode(text[index:])
-        except json.JSONDecodeError:
-            continue
-        if isinstance(candidate, dict) and "reply" in candidate:
-            data = candidate
-            break
-    if data is None or type(data.get("reply")) is not bool:
+    if len(text) > 16000:
+        raise ValueError("Oversized verdict")
+    if text.startswith("```") and text.endswith("```"):
+        text = text[3:-3].strip()
+        if text[:4].lower() == "json":
+            text = text[4:].strip()
+    # Don't pick a positive example out of an explanation or a nested object.
+    data = json.loads(text)
+    if not isinstance(data, dict) or type(data.get("reply")) is not bool:
         raise ValueError("Missing boolean reply")
     confidence = data.get("confidence")
     if isinstance(confidence, bool) or not isinstance(confidence, (float, int)):
