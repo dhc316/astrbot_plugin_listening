@@ -17,6 +17,7 @@ OUTPUT = ROOT / "_validation"
 OUTPUT.mkdir(exist_ok=True)
 RUNTIME = Path(tempfile.mkdtemp(prefix="host_", dir=OUTPUT))
 os.environ["ASTRBOT_ROOT"] = str(RUNTIME)
+os.chdir(RUNTIME)  # Older bundled plugins also write to relative data/ paths.
 sys.path.insert(0, str(RUNTIME))
 PLUGIN = RUNTIME / "data/plugins/astrbot_plugin_listening"
 PLUGIN.mkdir(parents=True)
@@ -45,6 +46,7 @@ config_dir.mkdir()
 )
 
 import httpx  # noqa: E402
+from astrbot.api import provider as sdk  # noqa: E402
 from astrbot.api.event import AstrMessageEvent  # noqa: E402
 from astrbot.api.message_components import At, Plain, Reply  # noqa: E402
 from astrbot.api.platform import (  # noqa: E402
@@ -55,11 +57,10 @@ from astrbot.api.platform import (  # noqa: E402
 )
 from astrbot.api.provider import LLMResponse, Provider  # noqa: E402
 from astrbot.core import LogBroker, astrbot_config, db_helper  # noqa: E402
+from astrbot.core.agent.message import TextPart  # noqa: E402
+from astrbot.core.config.default import VERSION  # noqa: E402
 from astrbot.core.core_lifecycle import AstrBotCoreLifecycle  # noqa: E402
 from astrbot.core.provider.entities import ProviderMeta, ProviderType  # noqa: E402
-from astrbot.core.provider.sources.system_one_decision_source import (  # noqa: E402
-    SystemOneDecisionProvider,
-)
 from astrbot.core.star.star_handler import (  # noqa: E402
     EventType,
     star_handlers_registry,
@@ -134,11 +135,13 @@ class ChatProvider(Provider):
 
 
 async def main():
+    print(f"AstrBot {VERSION}", flush=True)
     astrbot_config["dashboard"]["enable"] = False
     astrbot_config["platform"] = []
     astrbot_config["provider"] = []
     astrbot_config["provider_sources"] = []
-    astrbot_config["platform_settings"]["rate_limit"]["count"] = 0
+    # Earlier hosts interpret zero as "block every message", not "disabled".
+    astrbot_config["platform_settings"]["rate_limit"]["count"] = 1000
     astrbot_config["provider_settings"]["enable"] = True
     astrbot_config["provider_settings"]["streaming_response"] = False
     astrbot_config.save_config()
@@ -167,18 +170,28 @@ async def main():
             assert body["questions"]["reply"]["type"] == "noul"
             return httpx.Response(200, json={"answers": {"reply": {"noul": 0.95}}})
 
-        jev = SystemOneDecisionProvider(
-            {
-                "id": "validation-jev",
-                "type": "system_one_decision",
-                "api_base": "https://validation.invalid",
-                "key": "test",
-            },
-            {},
-            transport=httpx.MockTransport(transport),
-        )
-        pm.inst_map["validation-jev"] = jev
-        pm.decision_provider_insts.append(jev)
+        has_jev = hasattr(sdk, "DecisionProvider")
+        if has_jev:
+            from astrbot.core.provider.sources.system_one_decision_source import (
+                SystemOneDecisionProvider,
+            )
+
+            jev = SystemOneDecisionProvider(
+                {
+                    "id": "validation-jev",
+                    "type": "system_one_decision",
+                    "api_base": "https://validation.invalid",
+                    "key": "test",
+                },
+                {},
+                transport=httpx.MockTransport(transport),
+            )
+            pm.inst_map["validation-jev"] = jev
+            pm.decision_provider_insts.append(jev)
+        else:
+            # Exercise auto selection with a real Provider on pre-Decision hosts.
+            fallback = ChatProvider("validation-jev", judging=True)
+            pm.inst_map["validation-jev"] = fallback
         scheduler = next(iter(core.pipeline_scheduler_mapping.values()))
         module = importlib.import_module(type(plugin).__module__)
 
@@ -205,7 +218,8 @@ async def main():
         await process("小鲸鱼再来")
         assert state.rounds == 1 and len(chat.calls) == 4
         await process("方案怎么安排")
-        assert len(wire) == 1 and len(chat.calls) == 5 and state.rounds == 2
+        assert len(wire if has_jev else fallback.calls) == 1
+        assert len(chat.calls) == 5 and state.rounds == 2
 
         judge_chat = ChatProvider("validation-judge-chat", judging=True)
         pm.inst_map["validation-judge-chat"] = judge_chat
@@ -415,8 +429,9 @@ async def main():
         assert len(chat.calls) == before + 1
         contexts = chat.calls[-1]["contexts"]
         assert "只输出大写 NONE" in str(contexts[0])
-        assert "群聊参考：" in str(contexts)
-        assert "本条消息中出现的你的昵称" in str(contexts)
+        temp_parts = hasattr(TextPart, "mark_as_temp")
+        assert ("群聊参考：" in str(contexts)) == temp_parts
+        assert ("本条消息中出现的你的昵称" in str(contexts)) == temp_parts
         silent_stream = Event("你们俩先走")
         silent_stream.set_extra("enable_streaming", True)
         await scheduler.execute(silent_stream)
@@ -427,9 +442,15 @@ async def main():
         saved = await core.conversation_manager.get_conversation(
             first.unified_msg_origin, cid
         )
-        assert json.loads(saved.history) == history, (
-            "silent marker persisted in history"
-        )
+        persisted = json.loads(saved.history)
+        assert persisted[: len(history)] == history
+        extra = persisted[len(history) :]
+        if extra:
+            # 4.30's conversation journal can record input + empty assistant.
+            assert VERSION.startswith("4.30.")
+            assert [item["role"] for item in extra] == ["user", "assistant"] * 2
+            assert all(not item["content"] for item in extra[1::2])
+            assert "NONE" not in str(extra) and "群聊参考：" not in str(extra)
         literal = await process("输出原文", mention=True)
         assert literal.delivered and "NONE" in literal.delivered[0].get_plain_text()
         assert plugin.stats["silent"] == 2
@@ -449,12 +470,22 @@ async def main():
             assert len(chat.calls) == before + int(native)
             assert bool(quoted.delivered) == native
             assert state.rounds == (0 if native else 1)
+        old_chain = state.chain
+        chat.answer = "NONE"
+        native_stream = Event("原版流式原样输出", mention=True)
+        native_stream.set_extra("enable_streaming", True)
+        await scheduler.execute(native_stream)
+        assert "".join(m.get_plain_text() for m in native_stream.delivered) == "NONE"
+        assert state.chain != old_chain and state.rounds == 0
+        assert plugin.stats["silent"] == 2
         result = {
+            "native_stream_reopens_at_zero": True,
             "quoted_keywords_ignored_native_quote_preserved": True,
             "silent_marker_no_send_or_history": True,
+            "empty_journal_turns": len(extra) // 2,
             "silent_stream_split_marker": True,
             "native_literal_none_preserved": True,
-            "host_version": "4.29.4",
+            "host_version": VERSION,
             "loaded_plugin": metadata.name,
             "version": metadata.version,
             "real_pipeline": True,
@@ -462,12 +493,13 @@ async def main():
             "last_round_concurrent_senders": 12,
             "simulated_stream_requests": chat.streams,
             "successful_streamed_model_replies": sum(
-                bool(event.delivered) for event in (stream_event, late)
+                bool(event.delivered) for event in (stream_event, native_stream)
             ),
             "stale_automatic_streams_suppressed": 2,
             "name_wake_after_limit": True,
             "cross_user_group_window": True,
-            "jev_http_contract": True,
+            "jev_http_contract": True if has_jev else None,
+            "temporary_group_context": temp_parts,
             "ordinary_llm_adapter": True,
             "native_wakes_reopen_at_zero": True,
             "native_prefix_preserved": True,
@@ -493,7 +525,7 @@ async def main():
             "live_model_calls": 0,
             "runtime": str(RUNTIME),
         }
-        (OUTPUT / "host_result.json").write_text(
+        (OUTPUT / f"host_result-{VERSION}.json").write_text(
             json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         print("VERIFICATION_RESULT=" + json.dumps(result, ensure_ascii=False))

@@ -1542,6 +1542,25 @@ class PluginTriggerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class JudgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_auto_uses_chat_without_decision_service(self):
+        context = Context()
+        del context.decision
+        with patch("astrbot_plugin_listening.judge.DECISION_PROVIDER", ()):
+            result = await Judge(context, Settings(judge_provider_id="chat")).evaluate(
+                {}
+            )
+            self.assertEqual(result.probability, 0.9)
+            context.llm_generate.assert_awaited_once()
+
+    async def test_legacy_explicit_jev_never_calls_a_different_backend(self):
+        context = Context()
+        with patch("astrbot_plugin_listening.judge.DECISION_PROVIDER", ()):
+            result = await Judge(
+                context, Settings(judge_provider_id="chat", judge_backend="jev")
+            ).evaluate({})
+        self.assertTrue(result.error)
+        context.llm_generate.assert_not_awaited()
+
     async def test_plain_llm_uses_chat_provider(self):
         context = Context()
         judge = Judge(context, Settings(judge_provider_id="chat"))

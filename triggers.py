@@ -58,7 +58,8 @@ def watch_requests(event, context, blacklist, blocked):
                         plugin.name,
                         plugin.display_name,
                         plugin.root_dir_name,
-                        plugin.plugin_id,
+                        getattr(plugin, "plugin_id", None)
+                        or f"{plugin.author}/{plugin.name}",
                     )
                     if alias
                 )

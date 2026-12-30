@@ -7,13 +7,14 @@ import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, ResultContentType, filter
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star
-from astrbot.core.platform.astr_message_event import streaming_response_event
+from astrbot.core.platform import astr_message_event
 
 from .config import Settings, normalize
-from .judge import Judge
+from .judge import DECISION_PROVIDER, Judge
 from .silence import MARKER, add_silence_rule, is_marker, visible_chunks
 from .state import MESSAGE_CHARS, Chat, Reply, Store
 from .triggers import EXCLUDED_REQUEST, PLUGIN_REQUEST, watch_requests
@@ -23,7 +24,8 @@ NATIVE_WAKE = "_listening_native_wake"
 FIRST = 1_000_000
 LAST = -1_000_000
 _active = None
-_transport_stream: ContextVar[Reply | None] = ContextVar(
+_stream_event = getattr(astr_message_event, "streaming_response_event", None)
+_transport_stream: ContextVar[tuple | None] = ContextVar(
     "listening_stream", default=None
 )
 
@@ -107,6 +109,27 @@ class AllowedGroups(filter.CustomFilter):
         return _active is not None and _active.access_allowed(event)
 
 
+def group_filter(rule, **options):
+    """Register our standalone filters even on hosts with broken filter unions."""
+    try:
+        return filter.custom_filter(rule, **options)
+    except TypeError as exc:
+        # 4.13.2 evaluates CustomFilterAnd | CustomFilterOr as a constructor.
+        if "CustomFilterAnd.__init__" not in str(exc):
+            raise
+        from astrbot.core.star.register.star_handler import get_handler_or_create
+        from astrbot.core.star.star_handler import EventType
+
+        def register(handler):
+            metadata = get_handler_or_create(
+                handler, EventType.AdapterMessageEvent, **options
+            )
+            metadata.event_filters.append(rule())
+            return handler
+
+        return register
+
+
 class ListeningPlugin(Star):
     def __init__(self, context: Context, config):
         super().__init__(context)
@@ -114,6 +137,14 @@ class ListeningPlugin(Star):
         self.settings = Settings.load(config)
         self.store = Store(self.settings)
         self.judge = Judge(context, self.settings)
+        if (
+            self.settings.judge_enabled
+            and self.settings.judge_backend == "jev"
+            and not DECISION_PROVIDER
+        ):
+            logger.warning(
+                "当前 AstrBot 没有 Jev 接口，请在聆听中选择 llm 并填写聊天模型 ID。"
+            )
         self.clock = time.monotonic
         self.closed = False
         self.judges: set[asyncio.Task] = set()
@@ -183,10 +214,22 @@ class ListeningPlugin(Star):
 
         async def observed_send(message, *args, **kwargs):
             reply = getattr(message, "_listening_delivery", None)
+            if reply is None:
+                # Older hosts rewrap the original components in a new MessageChain.
+                result = event.get_result()
+                parts = getattr(result, "_listening_parts", ())
+                if parts and any(id(part) in parts for part in message.chain):
+                    reply = result._listening_delivery
             # Some adapters buffer stream chunks, then call event.send themselves.
             owner = reply
-            if owner is None and streaming_response_event.get() is event:
-                owner = _transport_stream.get()
+            transport = _transport_stream.get()
+            if (
+                owner is None
+                and transport
+                and transport[0] is event
+                and (_stream_event is None or _stream_event.get() is event)
+            ):
+                owner = transport[1]
             if not self.can_deliver(event, observation, owner):
                 return None
             result = await send(message, *args, **kwargs)
@@ -204,16 +247,17 @@ class ListeningPlugin(Star):
         async def observed_streaming(generator, *args, **kwargs):
             reply = observation.reply
             result = event.get_result()
-            if (
-                reply is None
-                or streaming_response_event.get() is not event
-                or getattr(result, "result_content_type", None)
-                != ResultContentType.STREAMING_RESULT
+            if getattr(
+                result, "result_content_type", None
+            ) != ResultContentType.STREAMING_RESULT or (
+                _stream_event.get() is not event
+                if _stream_event is not None
+                else generator is not result.async_stream
             ):
                 return await streaming(generator, *args, **kwargs)
             seen = complete = False
             chunks = generator
-            if reply.allow_silence:
+            if reply is not None and reply.allow_silence:
                 # Don't open a platform stream (some adapters send placeholders)
                 # until we know that the reply is not a silence marker.
                 visible = visible_chunks(generator, reply)
@@ -229,8 +273,11 @@ class ListeningPlugin(Star):
                 chunks = with_first()
 
             async def tracked():
-                nonlocal seen, complete
+                nonlocal seen, complete, reply
                 async for chunk in chunks:
+                    if reply is None:
+                        # A lazy runner can enter the request hook on first read.
+                        reply = observation.reply
                     if not self.can_deliver(event, observation, reply):
                         # Drain the host generator so model finalizers still run.
                         continue
@@ -246,16 +293,22 @@ class ListeningPlugin(Star):
                     yield chunk
                 complete = True
 
-            token = _transport_stream.set(reply)
+            token = _transport_stream.set((event, reply))
             try:
                 sent = await streaming(tracked(), *args, **kwargs)
             finally:
                 _transport_stream.reset(token)
-            if seen and complete and reply is observation.reply:
+            if seen and complete and reply is not None and reply is observation.reply:
                 self.delivered(event, reply)
             return sent
 
         event.send_streaming = observed_streaming
+
+    @filter.on_waiting_llm_request(priority=FIRST)
+    async def prepare_delivery(self, event: AstrMessageEvent):
+        """Lazy runners can start streaming before the request hook fires."""
+        if self.eligible(event):
+            self.watch_delivery(event, self.observe(event))
 
     @filter.on_decorating_result(priority=LAST)
     async def tag_delivery(self, event: AstrMessageEvent):
@@ -294,7 +347,10 @@ class ListeningPlugin(Star):
             event.clear_result()
             return
         result._listening_delivery = reply
-        derive = result.derive
+        derive = getattr(result, "derive", None)
+        if derive is None:
+            result._listening_parts = {id(part) for part in result.chain}
+            return
 
         def derive_segment(*args, **kwargs):
             segment = derive(*args, **kwargs)
@@ -332,7 +388,7 @@ class ListeningPlugin(Star):
                 return None
         return reply
 
-    @filter.custom_filter(EnabledGroups, priority=FIRST)
+    @group_filter(EnabledGroups, priority=FIRST)
     async def listen(self, event: AstrMessageEvent):
         """Select one own request, or leave other wake sources to the host."""
         if not self.eligible(event):
@@ -436,6 +492,8 @@ class ListeningPlugin(Star):
         chat = observation.chat
         if not text or not s.judge_enabled or not s.judge_provider_id:
             return None
+        if s.judge_backend == "jev" and not DECISION_PROVIDER:
+            return None
         chat.since_judge += 1
         if chat.judging is not None or not chat.due(
             now, s.stage(now - chat.started_at)
@@ -481,7 +539,7 @@ class ListeningPlugin(Star):
             return None
         if verdict.error:
             self.stats["judge_errors"] += 1
-            self.logger.debug("Listening judge failed: %s", verdict.error)
+            logger.debug("Listening judge failed: %s", verdict.error)
             return None
         if verdict.probability <= 0 or verdict.probability < s.judge_threshold:
             return None
@@ -490,7 +548,7 @@ class ListeningPlugin(Star):
             reply.reason = "小模型同意接话"
         return reply
 
-    @filter.custom_filter(EnabledGroups, priority=LAST)
+    @group_filter(EnabledGroups, priority=LAST)
     async def enforce(self, event: AstrMessageEvent) -> None:
         """Reassert the default-pipeline policy after normal plugin handlers."""
         if not self.eligible(event):
@@ -601,7 +659,7 @@ class ListeningPlugin(Star):
             self.store.commit(reply, self.clock())
 
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.custom_filter(AllowedGroups)
+    @group_filter(AllowedGroups)
     @filter.command("listen", alias={"聆听"})
     async def status(self, event: AstrMessageEvent):
         """Show current listening rounds, expiry, stage, and model counters."""
@@ -639,7 +697,7 @@ class ListeningPlugin(Star):
         )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.custom_filter(AllowedGroups)
+    @group_filter(AllowedGroups)
     @filter.command("listen_reset", alias={"聆听重置"})
     async def reset(self, event: AstrMessageEvent):
         """Invalidate old requests and close the current group window."""

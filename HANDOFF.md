@@ -1,6 +1,6 @@
 # 聆听·自动连续对话｜开发交接
 
-基线：**1.5.0，AstrBot 4.29.4，Python 3.12**。仓库 [dhc316/astrbot_plugin_listening](https://github.com/dhc316/astrbot_plugin_listening)。先读 [README 配置与效果](README.md)，再看下方事件流程。测试覆盖与边界见 [VALIDATION.md](VALIDATION.md)。
+基线：**1.5.1，AstrBot ≥4.12.0 且 <5，Python 3.12 验证**。仓库 [dhc316/astrbot_plugin_listening](https://github.com/dhc316/astrbot_plugin_listening)。先读 [README 配置与效果](README.md)，再看下方事件流程。测试覆盖与边界见 [VALIDATION.md](VALIDATION.md)。
 
 ## 先跑通再改
 
@@ -19,7 +19,15 @@ $py = (Resolve-Path .\.venv\Scripts\python.exe).Path
 git diff --check
 ```
 
-每步检查退出码。1.5.0 应有 106 个单元测试通过，集成脚本输出 `VERIFICATION_RESULT=`，结果在 `_validation/host_result.json`。它会创建独立的 `_validation/host_*` 目录，使用真实宿主、临时数据库和两个测试插件，模拟模型及平台传输，不需要密钥。不要用 `python -O` 跑，脚本依赖 assert。CI 环境见 [.github/workflows/ci.yml](.github/workflows/ci.yml)。
+每步检查退出码。1.5.1 在 4.29.4 上应有 108 个单元测试通过，集成脚本输出 `VERIFICATION_RESULT=`，结果在 `_validation/host_result-<版本>.json`。它会创建独立的 `_validation/host_*` 目录，使用真实宿主、临时数据库和两个测试插件，模拟模型及平台传输，不需要密钥。不要用 `python -O` 跑，脚本依赖 assert。多版本运行命令见 [验证记录](VALIDATION.md) 和 [CI](.github/workflows/ci.yml)。
+
+## 旧版适配入口
+
+- 优先检查宿主实际接口，不要按版本字符串分叉业务。判断服务是可选依赖，禁止在插件顶层直接导入 DecisionProvider 或 streaming_response_event。旧版没有 Jev 时 auto 走配置的普通模型，指定 jev 时跳过，严禁擅自切换提供商。
+- 4.13.2 的 custom_filter 装饰器在求类型并集时会误调用 CustomFilterAnd 构造器。group_filter 只对该 TypeError 使用旧注册入口，不要吞掉其他注册错误。
+- 缺少 TextPart.mark_as_temp 时保留静默规则，不附带额外群聊数据。缺少 plugin_id 时用 author/name。保留旧版全局 logger 的可用性。
+- 没有 derive 时，宿主把原组件重组为新消息链，按组件身份追踪发送，不能按文本相等判断。没有流式 ContextVar 时，只认当前结果的 async_stream 本身。新宿主可能延迟到流式消费时才进入请求钩子，所以 prepare_delivery 先安装发送观察，guard_request 再判断归属。
+- 别为清理静默记录删除整段会话，特别是有事件日志的 4.30.x。区分“没有发送标记”和“宿主没有持久化任何回合”，详见 VALIDATION。
 
 ## 从一条群消息追到一次计数
 
@@ -59,4 +67,4 @@ git diff --check
 - 升级宿主时重点复核 [唤醒与请求管道](https://github.com/AstrBotDevs/AstrBot/tree/v4.29.4/astrbot/core/pipeline)、[事件发送实现](https://github.com/AstrBotDevs/AstrBot/blob/v4.29.4/astrbot/core/platform/astr_message_event.py) 和临时 TextPart 的历史过滤。第三方直连 API、独立广播、提前发出的工具消息不受本插件统一控制。真实群聊识别效果、语音与在线协议需另行实测。
 - 新增运行模块必须同时加入 `tests/verify_host.py` 的复制列表与 `tools/package.py` 的 ZIP 白名单。改版本时更新 metadata.yaml、README、VALIDATION 和本文涉及的基线。执行 `& $py tools/package.py`，检查 `dist/astrbot_plugin_listening.zip` 只有一个同名插件根目录，不含日志、配置密钥、缓存和测试库。
 - 仅在获得发布授权时使用本机 Git。确认登录账号为 `dhc316`，不是这个账号就暂停；不要用提交作者名代替认证检查。核对 diff 后推送 main，不强推。Validate 通过后再发布同版本标签和 ZIP，核对标签指向、下载件 SHA256。勿提交本机凭证、`_validation` 和 `dist`。
-- 仅想取消静默：关闭 `allow_silent_reply` 并重载。完整回退：保留配置，使用 [1.4.0 安装包](https://github.com/dhc316/astrbot_plugin_listening/releases/tag/1.4.0) 替换同一插件并重载；不要同时加载两份。
+- 仅想取消静默：关闭 `allow_silent_reply` 并重载。完整回退：恢复部署前备份；4.29.4 及以上可回退至 [1.5.0](https://github.com/dhc316/astrbot_plugin_listening/releases/tag/1.5.0)，更早的宿主不要安装该版本。不要同时加载两份。

@@ -19,7 +19,10 @@ def add_silence_rule(request, event, recent, last_bot, nickname):
     if RULE in (request.system_prompt or ""):
         return
     request.system_prompt = (request.system_prompt or "") + "\n" + RULE
-    if not recent and not last_bot and not nickname:
+    # Never save other members' snippets to a user's permanent chat history.
+    if not hasattr(TextPart, "mark_as_temp") or (
+        not recent and not last_bot and not nickname
+    ):
         return
     context = {
         "当前发言人": str(event.get_sender_name())[:60],

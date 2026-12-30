@@ -127,7 +127,7 @@
     "description": "判断后端",
     "type": "string",
     "default": "auto",
-    "hint": "auto 根据提供商类型选择；jev 使用 AstrBot 判断提供商；llm 使用普通聊天模型。",
+    "hint": "推荐 auto。旧版没有“判断”提供商时，填写普通聊天模型 ID，选择 auto 或 llm。只有宿主支持 Jev 时才选 jev。",
     "options": [
       "auto",
       "jev",

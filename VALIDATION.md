@@ -1,12 +1,26 @@
 # 验证记录
 
-验证版本为 1.5.0，环境为 Windows、Python 3.12.6、AstrBot 4.29.4。
+验证版本为 1.5.1，环境为 Windows、Python 3.12.6。单测基线为 AstrBot 4.29.4。
+
+## 宿主兼容性
+
+以下为实际运行 `tests/verify_host.py` 的版本，不代表每个补丁版都测过。使用 [AstrBot 官方 PyPI 发行包](https://pypi.org/project/astrbot/#history)，逐个在独立 Python 进程里加载，复用基线环境的依赖。测试使用真实消息管道和数据库；平台传输、聊天模型与 Jev 服务用本地替身。未逐一验证各版本的前端、插件市场或全新依赖环境。
+
+| 宿主版本 | 实测结果 |
+| --- | --- |
+| 4.12.0、4.13.2、4.14.8、4.15.0、4.16.0、4.17.6、4.18.3、4.19.5、4.20.0、4.21.0、4.22.3、4.23.6 | 管道通过。重组消息链按组件身份识别。无临时内容标记时，保留静默指令，不附带额外群聊片段。 |
+| 4.24.0、4.25.0、4.26.0、4.26.8、4.27.0、4.28.0、4.28.2、4.29.0、4.29.1、4.29.2、4.29.3 | 管道通过。临时片段不写入历史，auto 可以选择普通聊天模型。 |
+| 4.29.4 | 管道与 Jev 协议检查通过，静默不追加会话历史。 |
+| 4.30.5 | 管道与 Jev 协议检查通过。宿主可记录用户输入与空助手回合，未写入标记。 |
+| 4.30.0 | **历史检查未通过**。宿主在插件收到回调前已记录助手原文。普通及流式标记均未发到群里，未开窗、未续期，但历史里有 `NONE`。不通过回写数据库删除原记录。 |
+
+1.5.0 在 4.12.0、4.20.0、4.24.0、4.26.8 导入时因缺少 streaming_response_event 失败。1.5.1 按实际接口选用宿主流式标记或当前结果的异步生成器。另在 4.13.2 复现了 CustomFilterAnd 构造错误；仅此错误改用宿主已有的处理器注册接口，不修改框架代码。
 
 ## 已完成
 
 ### 回归测试
 
-106 个自动化测试通过，使用真实 AstrBot SDK，替换模型网络调用和平台发送边界。
+108 个自动化测试通过，使用真实 AstrBot SDK，替换模型网络调用和平台发送边界。额外覆盖无 DecisionProvider 时的 auto 普通模型选择和指定 jev 时不调用其他后端。
 
 覆盖：
 
@@ -50,7 +64,7 @@
 3. 模拟聊天模型提供真实 `LLMResponse`，确认最终发送的是预期回答，而非错误提示。
 4. 验证第 1、2、3 轮后停止自动判断，昵称可以重开新链。
 5. 验证跨用户的群级监听。
-6. 实例化官方 `SystemOneDecisionProvider`，通过 `httpx.MockTransport` 验证 `/systemone`、`jev-latest`、`noul` 题型及答案的完整适配链路。
+6. 支持判断服务时实例化官方 `SystemOneDecisionProvider`，通过 `httpx.MockTransport` 验证 `/systemone`、`jev-latest`、`noul` 题型及答案的完整适配链路。旧版验证 auto 普通模型路径，Jev 测试结果记为 null。
 7. 验证普通聊天模型作为判断后端。
 8. 验证开关两种状态，原版 @ 和唤醒前缀均能重开窗口。高优先级主动回复插件与本插件同时命中时，开关开启产生 1 次请求，关闭产生 2 次请求。
 9. 验证群聊与用户白名单、黑白冲突、空白名单，以及排除消息不进入本插件观察状态。
@@ -90,4 +104,19 @@ python -m ruff format --check .
 python tools/package.py
 ```
 
-集成验证的机器可读结果写入本地 `_validation/host_result.json`；该目录不会被提交或打包。
+复现旧版可在上述环境中临时指定宿主包目录，不替换已安装的 AstrBot：
+
+```powershell
+$version = '4.12.0'
+$target = Join-Path $PWD "_validation/sdk-$version"
+python -m pip install --no-deps --target $target "astrbot==$version"
+$oldPath = $env:PYTHONPATH
+try {
+    $env:PYTHONPATH = $target
+    python -B tests/verify_host.py
+} finally {
+    $env:PYTHONPATH = $oldPath
+}
+```
+
+核对输出的 `host_version` 与目标一致。机器可读结果写入本地 `_validation/host_result-<版本>.json`；该目录不会被提交或打包。

@@ -7,14 +7,11 @@ import json
 import math
 from dataclasses import dataclass
 
-from astrbot.api.provider import (
-    DecisionBooleanAnswer,
-    DecisionBooleanQuestion,
-    DecisionProvider,
-    Provider,
-)
+from astrbot.api import provider as sdk
 
 from .config import Settings
+
+DECISION_PROVIDER = getattr(sdk, "DecisionProvider", ())
 
 RULE = (
     "判断群聊机器人是否应回复当前消息。机器人刚参与过本段对话。"
@@ -67,20 +64,22 @@ class Judge:
                     backend = s.judge_backend
                     if backend == "auto":
                         backend = (
-                            "jev" if isinstance(provider, DecisionProvider) else "llm"
+                            "jev" if isinstance(provider, DECISION_PROVIDER) else "llm"
                         )
                     if backend == "jev":
-                        if not isinstance(provider, DecisionProvider):
+                        if not DECISION_PROVIDER:
+                            return Verdict(error="Jev unavailable on this host")
+                        if not isinstance(provider, DECISION_PROVIDER):
                             raise ValueError(
                                 "Configured provider is not a DecisionProvider"
                             )
                         answers = await self.context.decision.ask(
-                            {"reply": DecisionBooleanQuestion(RULE)},
+                            {"reply": sdk.DecisionBooleanQuestion(RULE)},
                             state=payload,
                             provider_id=s.judge_provider_id,
                         )
                         answer = answers.get("reply")
-                        if not isinstance(answer, DecisionBooleanAnswer):
+                        if not isinstance(answer, sdk.DecisionBooleanAnswer):
                             raise ValueError("Missing Jev boolean answer")
                         probability = answer.probability
                         if (
@@ -91,7 +90,7 @@ class Judge:
                         ):
                             raise ValueError("Invalid Jev probability")
                         return Verdict(float(probability))
-                    if not isinstance(provider, Provider):
+                    if not isinstance(provider, sdk.Provider):
                         raise TypeError("Configured provider is not a chat Provider")
                     response = await self.context.llm_generate(
                         chat_provider_id=s.judge_provider_id,
