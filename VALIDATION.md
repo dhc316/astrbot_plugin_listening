@@ -109,6 +109,8 @@ python tools/package.py
 ```powershell
 $version = '4.12.0'
 $target = Join-Path $PWD "_validation/sdk-$version"
+# 旧版 AstrBot 自己的依赖，放在隔离目录，不加入插件 requirements.txt
+python -m pip install --target $target "colorlog>=6.9.0" "beautifulsoup4>=4.13.4" "defusedxml>=0.7.1" "lxml-html-clean>=0.4.2" "readability-lxml>=0.8.4.1"
 python -m pip install --no-deps --target $target "astrbot==$version"
 $oldPath = $env:PYTHONPATH
 try {

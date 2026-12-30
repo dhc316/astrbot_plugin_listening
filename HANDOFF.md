@@ -25,6 +25,7 @@ git diff --check
 
 - 优先检查宿主实际接口，不要按版本字符串分叉业务。判断服务是可选依赖，禁止在插件顶层直接导入 DecisionProvider 或 streaming_response_event。旧版没有 Jev 时 auto 走配置的普通模型，指定 jev 时跳过，严禁擅自切换提供商。
 - 4.13.2 的 custom_filter 装饰器在求类型并集时会误调用 CustomFilterAnd 构造器。group_filter 只对该 TypeError 使用旧注册入口，不要吞掉其他注册错误。
+- CI 对旧版另装 colorlog 等旧宿主依赖。若在导入 astrbot.core 时就失败，先核对目标 wheel 的 Requires-Dist，不要把这些依赖写入插件 requirements.txt。
 - 缺少 TextPart.mark_as_temp 时保留静默规则，不附带额外群聊数据。缺少 plugin_id 时用 author/name。保留旧版全局 logger 的可用性。
 - 没有 derive 时，宿主把原组件重组为新消息链，按组件身份追踪发送，不能按文本相等判断。没有流式 ContextVar 时，只认当前结果的 async_stream 本身。新宿主可能延迟到流式消费时才进入请求钩子，所以 prepare_delivery 先安装发送观察，guard_request 再判断归属。
 - 别为清理静默记录删除整段会话，特别是有事件日志的 4.30.x。区分“没有发送标记”和“宿主没有持久化任何回合”，详见 VALIDATION。
